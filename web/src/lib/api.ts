@@ -8,12 +8,6 @@ export interface Grant {
   kind: string;
 }
 
-export interface CreatedGrant {
-  key: string;
-  name: string;
-  folder: string;
-  permissions: Permission[];
-}
 
 export interface Status {
   configured: boolean;

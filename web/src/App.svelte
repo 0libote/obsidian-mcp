@@ -30,8 +30,12 @@
     }
   }
 
+  let sessionRevision = 0;
+
   async function refresh() {
-    status = await fetchStatus();
+    const revision = sessionRevision;
+    const next = await fetchStatus();
+    if (revision === sessionRevision) status = next;
   }
 
   async function unlock(username: string, password: string, key?: string) {
@@ -42,6 +46,7 @@
   }
 
   function expire() {
+    sessionRevision++;
     status = null;
     error = 'Your session expired. Sign in again.';
   }
@@ -49,6 +54,7 @@
   async function signOut() {
     try {
       await logout();
+      sessionRevision++;
       status = null;
       error = '';
     } catch (err) {
