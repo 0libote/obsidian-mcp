@@ -11,7 +11,7 @@ docker compose up -d --build
 docker compose exec obsidian-mcp cat /data/owner
 ```
 
-Open [localhost:8731](http://localhost:8731). Enter the one-time setup key printed above and choose a WebUI username and password of at least 12 characters. The first successful claim disables the key and deletes its file. The password is stored as an Argon2id hash. Sign in with the local account for management and OAuth approval, including before you connect Obsidian. Sessions last 12 hours and sign-out revokes the current session. Keep the setup key and dashboard password out of MCP clients.
+Open [localhost:8731](http://localhost:8731). Enter the one-time setup key printed above and choose a WebUI username and password. The first successful claim disables the key and deletes its file. The password is stored as an Argon2id hash. Sign in with the local account for management and OAuth approval, including before you connect Obsidian. Sessions last 12 hours and sign-out revokes the current session. Keep the setup key and dashboard password out of MCP clients.
 
 The service binds to loopback by default. For remote use, put a trusted HTTPS reverse proxy or tunnel in front of it, preserve the public Host header and set `PUBLIC_URL=https://notes.example.org` in a local `.env` before starting. Never send owner or Sync credentials over unencrypted networks.
 

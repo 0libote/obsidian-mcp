@@ -104,7 +104,7 @@
           </details>
         {/if}
         <label>Username<input required name="username" autocomplete="username" bind:value={username} /></label>
-        <label>{claimed ? 'Password' : 'Password (at least 12 characters)'}<input required type="password" name="password" minlength={claimed ? 1 : 12} autocomplete={claimed ? 'current-password' : 'new-password'} bind:value={localPassword} /></label>
+        <label>Password<input required type="password" name="password" autocomplete={claimed ? 'current-password' : 'new-password'} bind:value={localPassword} /></label>
         {#if !claimed}
           <label>Confirm password<input required type="password" autocomplete="new-password" bind:value={confirm} /></label>
         {/if}

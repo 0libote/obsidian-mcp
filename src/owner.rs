@@ -118,10 +118,10 @@ pub async fn login(app: App, claim: bool, input: V) -> Response {
                 {
                     return Ok(error(StatusCode::UNAUTHORIZED, "Invalid setup key."));
                 }
-                if password.chars().count() < 12 || password == key.trim() {
+                if password == key.trim() {
                     return Ok(error(
                         StatusCode::BAD_REQUEST,
-                        "Choose a new password of at least 12 characters.",
+                        "Choose a password different from the setup key.",
                     ));
                 }
                 None

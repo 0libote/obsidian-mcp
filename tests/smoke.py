@@ -47,9 +47,10 @@ def exercise(root):
     owner = (root / "owner").read_text().strip()
     assert call("/api/setup") == {"configured": False, "claimed": False}
     call("/api/status", key=owner, status=401)
-    username, password = "owner", "test-password-123"
+    username, password = "owner", "x"
     claim = {"key": owner, "username": username, "password": password}
     call("/api/claim", dict(claim, key="wrong"), status=401)
+    call("/api/claim", dict(claim, password=""), status=400)
     call("/api/claim", claim, opener=web)
     assert not (root / "owner").exists()
     cookie = "; ".join(f"{c.name}={c.value}" for c in jar)
