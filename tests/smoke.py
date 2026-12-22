@@ -88,10 +88,12 @@ def exercise(root):
 
 def simulate_sync(root):
     owner = (root / "owner").read_text().strip()
+    assert call("/api/setup", key=owner) == {"configured": False}
     credentials = {"email": "test@example.org", "password": "dummy-pass", "mfa": "123456"}
     assert call("/api/login", credentials, owner)["vaults"] == ["Notes", "Team"]
     setup = {"vault": "Notes", "password": "vault-secret", "write": True}
     call("/api/connect", setup, owner)
+    assert call("/api/setup", key=owner) == {"configured": True}
     call("/api/connect", setup, owner, 400)
     assert (root / "sync-mode").read_text() == "bidirectional"
     for _ in range(50):

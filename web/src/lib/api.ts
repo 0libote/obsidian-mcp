@@ -16,6 +16,7 @@ export interface CreatedGrant {
 }
 
 export interface Status {
+  configured: boolean;
   origin: string;
   sync: string;
   notes: number;
@@ -155,6 +156,7 @@ async function apiRequest<T>(path: string, options: RequestOptions = {}): Promis
 export async function fetchStatus(secret?: string): Promise<Status> {
   const raw = await apiRequest<Partial<Status>>('/api/status', { secret });
   return {
+    configured: raw.configured === true,
     origin: typeof raw.origin === 'string' ? raw.origin : '',
     sync: typeof raw.sync === 'string' ? raw.sync : 'unknown',
     notes: typeof raw.notes === 'number' && Number.isFinite(raw.notes) ? raw.notes : 0,
@@ -202,4 +204,9 @@ export function approveOAuth(input: ApproveInput, secret?: string): Promise<{ re
     }
     return result;
   });
+}
+
+export async function configured(): Promise<boolean> {
+  const result = await apiRequest<{ configured: boolean }>('/api/setup', {secret: ''});
+  return result.configured;
 }

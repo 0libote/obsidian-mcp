@@ -53,8 +53,12 @@ async fn run(args: &[&str], message: &str) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+pub fn configured() -> bool {
+    Path::new(MODE).exists()
+}
+
 fn require_setup() -> Result<(), String> {
-    if Path::new(MODE).exists() {
+    if configured() {
         return Err(
             "This instance already has a vault. Use a fresh data volume for another vault.".into(),
         );
@@ -146,7 +150,7 @@ pub async fn connect(input: V) -> Result<V, String> {
     Ok(json!({}))
 }
 pub fn status() -> String {
-    if !Path::new(MODE).exists() {
+    if !configured() {
         return "Not connected".into();
     }
     if !RUNNING.load(Ordering::Acquire) {
@@ -164,7 +168,7 @@ pub fn writable() -> bool {
 }
 pub fn start() {
     tokio::spawn(async {
-        while !Path::new(MODE).exists() {
+        while !configured() {
             WAKE.notified().await
         }
         let Ok(mode) = fs::read_to_string(MODE) else {

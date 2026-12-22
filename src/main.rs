@@ -133,7 +133,7 @@ fn status(app: &App, db: &Connection) -> rusqlite::Result<V> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({
         "origin":app.origin,
-        "sync":sync::status(),
+        "sync":sync::status(), "configured":sync::configured(),
         "notes":vault::count(db),
         "grants":grants,
         "events":events
@@ -212,6 +212,10 @@ async fn main() {
     };
     let web = std::env::var("WEB_DIR").unwrap_or_else(|_| "/app/web".into());
     let router = Router::new()
+        .route(
+            "/api/setup",
+            get(|| async { Json(json!({"configured":sync::configured()})) }),
+        )
         .route("/health", get(|| async { "ok" }))
         .route(
             "/api/status",

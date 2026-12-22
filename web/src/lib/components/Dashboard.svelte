@@ -7,7 +7,7 @@
   import GrantList from './GrantList.svelte';
   import Icon from './Icon.svelte';
   import Logo from './Logo.svelte';
-  import SetupPanel from './SetupPanel.svelte';
+
 
   interface Props {
     status: Status;
@@ -126,16 +126,7 @@
         <span class="nav-icon"><Icon name="key" size={17} /></span>
         <span>Access</span>
       </a>
-      <a
-        class="nav-link {activeSection === 'setup' ? 'active' : ''}"
-        href="#setup"
-        aria-current={activeSection === 'setup' ? 'true' : undefined}
-        onclick={() => selectSection('setup')}
-      >
-        <span class="nav-icon"><Icon name="server" size={17} /></span>
-        <span>Setup</span>
-        <span class="nav-tag">Optional</span>
-      </a>
+
 
       <p class="nav-label nav-label-spaced">Monitor</p>
       <a
@@ -232,13 +223,7 @@
       >
         Access
       </a>
-      <a
-        href="#setup"
-        class={activeSection === 'setup' ? 'active' : ''}
-        onclick={() => selectSection('setup')}
-      >
-        Setup <span class="mobile-tag">Optional</span>
-      </a>
+
       <a
         href="#activity"
         class={activeSection === 'activity' ? 'active' : ''}
@@ -317,17 +302,6 @@
             onRevoked={() => (createdGrant = null)}
           />
         </div>
-      </section>
-
-      <section id="setup" data-section="setup" class="section-block" aria-labelledby="setup-heading">
-        <div class="section-heading">
-          <div>
-            <p class="eyebrow">Connection</p>
-            <h2 id="setup-heading">Vault setup</h2>
-            <p class="section-sub">Optional. Connect an Obsidian vault only when you need to.</p>
-          </div>
-        </div>
-        <SetupPanel {onRefresh} {onExpired} />
       </section>
 
       <section id="activity" data-section="activity" class="section-block" aria-label="Activity">
@@ -462,22 +436,6 @@
     opacity: 1;
   }
 
-  .nav-tag {
-    display: inline-flex;
-    align-items: center;
-    height: 18px;
-    margin-left: auto;
-    padding: 0 6px;
-    color: #fcd34d;
-    background: rgba(251, 191, 36, 0.075);
-    border: 1px solid rgba(251, 191, 36, 0.16);
-    border-radius: 5px;
-    font-size: 8.5px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    line-height: 1;
-    text-transform: uppercase;
-  }
 
   .nav-count {
     display: inline-flex;
@@ -855,19 +813,6 @@
       border-color: rgba(139, 123, 247, 0.24);
     }
 
-    .mobile-tag {
-      display: inline-flex;
-      align-items: center;
-      height: 16px;
-      padding: 0 5px;
-      color: #fcd34d;
-      background: rgba(251, 191, 36, 0.08);
-      border-radius: 4px;
-      font-size: 8px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-    }
 
     .mobile-count {
       display: inline-flex;
