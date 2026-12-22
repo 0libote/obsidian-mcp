@@ -68,7 +68,7 @@ async fn register(State(a): State<App>, Json(input): Json<V>) -> Response {
     }
     (StatusCode::CREATED,Json(json!({"client_id":id,"redirect_uris":uris,"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}))).into_response()
 }
-pub fn grant(a: &App, db: &Connection, input: &V, oauth: bool) -> Result<V, String> {
+fn access(input: &V) -> Result<(&str, String), String> {
     let folder = input["folder"]
         .as_str()
         .ok_or("Missing folder")?
@@ -92,14 +92,44 @@ pub fn grant(a: &App, db: &Connection, input: &V, oauth: bool) -> Result<V, Stri
                 })
         })
         .ok_or("Select permissions")?;
-    let permissions = json!(perms).to_string();
+    Ok((folder, json!(perms).to_string()))
+}
+fn key_name(input: &V) -> Result<&str, String> {
+    let name = field(input, "name").trim();
+    if name.is_empty() || name.len() > 100 {
+        return Err("Enter a short name".into());
+    }
+    Ok(name)
+}
+pub fn edit_grant(db: &Connection, input: &V) -> Result<V, String> {
+    let (folder, permissions) = access(input)?;
+    let id = field(input, "id");
+    let kind: String = db
+        .query_row(
+            "SELECT kind FROM grants WHERE id=? AND token IS NOT NULL",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Client access no longer exists")?;
+    let name = if kind == "API key" {
+        Some(key_name(input)?)
+    } else {
+        None
+    };
+    db.execute(
+        "UPDATE grants SET name=coalesce(?,name),folder=?,permissions=? WHERE id=?",
+        params![name, folder, permissions, id],
+    )
+    .map_err(|_| "Cannot update access")?;
+    audit(db, "Client access updated");
+    Ok(json!({}))
+}
+pub fn grant(a: &App, db: &Connection, input: &V, oauth: bool) -> Result<V, String> {
+    let (folder, permissions) = access(input)?;
     let id = secret();
     let key = secret();
     if !oauth {
-        let name = field(input, "name").trim();
-        if name.is_empty() || name.len() > 100 {
-            return Err("Enter a short name".into());
-        }
+        let name = key_name(input)?;
         db.execute(
             "INSERT INTO grants(id,name,folder,permissions,kind,token) VALUES(?,?,?,?,'API key',?)",
             params![id, name, folder, permissions, hash(&key)],

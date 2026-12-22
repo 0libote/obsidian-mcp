@@ -136,6 +136,10 @@ export function createGrant(input: { name: string; folder: string; permissions: 
   return apiRequest<{ key: string }>('/api/grants', { method: 'POST', body: input });
 }
 
+export function editGrant(input: Omit<Grant, 'kind'>) {
+  return apiRequest('/api/edit', { method: 'POST', body: input });
+}
+
 export function revokeGrant(id: string): Promise<Record<string, unknown>> {
   return apiRequest<Record<string, unknown>>('/api/revoke', { method: 'POST', body: { id } });
 }

@@ -32,7 +32,7 @@ Use Streamable HTTP at `/mcp` on the same origin as the dashboard.
 
 - **OAuth** — Clients supporting dynamic registration can discover authorization metadata, register a public client and request access using the authorization code flow with S256 PKCE. Check the callback address before approving the folder and permissions. Access tokens last one hour. Refresh tokens rotate and expire after 30 days of inactivity.
 - **API key** — Issue a separate key per client and send it as `Authorization: Bearer <key>`. Keys are displayed once and remain valid until revoked.
-- **Revocation** — Revoke access from the dashboard. Each request checks the current grant. Revoke and reissue to narrow permissions.
+- **Client access** — Choose **Edit** on the dashboard to change the folder or permissions for an API key or OAuth client. Changes apply on the next request without reconnecting. You can also rename API keys or revoke access entirely.
 
 Use a vault-relative folder such as `Projects/Work`. An empty folder covers the whole vault. Paths supplied to tools are relative to the vault root. Hidden paths and symbolic links are excluded. Search returns snippets so treat search permission as content access.
 

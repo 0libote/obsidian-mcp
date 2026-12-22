@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { errorMessage, isAuthError, reindexVault, revokeGrant, type Grant, type Status } from '../api';
   import CopyButton from './CopyButton.svelte';
-  import GrantCreate from './GrantCreate.svelte';
+  import GrantDialog from './GrantDialog.svelte';
   import Icon from './Icon.svelte';
   import Logo from './Logo.svelte';
 
@@ -14,7 +14,7 @@
   }
 
   let { status, onRefresh, onLock, onExpired }: Props = $props();
-  let creating = $state(false);
+  let editor = $state<Grant | 'new' | null>(null);
   let busy = $state('');
   let error = $state('');
   let stale = $state(false);
@@ -54,7 +54,7 @@
 
   onMount(() => {
     function update() {
-      if (!document.hidden && !creating) void run('auto');
+      if (!document.hidden && !editor) void run('auto');
     }
     const timer = setInterval(update, 15000);
     document.addEventListener('visibilitychange', update);
@@ -99,13 +99,16 @@
     <section>
       <div class="bar">
         <h2>Client access</h2>
-        <button class="primary" disabled={!!busy} onclick={() => creating = true}>New API key</button>
+        <button class="primary" disabled={!!busy} onclick={() => editor = 'new'}>New API key</button>
       </div>
       {#each status.grants as grant (grant.id)}
         <div class="grant">
           <div><strong>{grant.name}</strong><small>{grant.kind}</small></div>
           <div><code>{grant.folder || '/'}</code><small>{grant.permissions.join(', ')}</small></div>
-          <button disabled={!!busy} onclick={() => revoke(grant)}>Revoke</button>
+          <div class="actions">
+            <button disabled={!!busy} onclick={() => editor = grant}>Edit</button>
+            <button disabled={!!busy} onclick={() => revoke(grant)}>Revoke</button>
+          </div>
         </div>
       {:else}
         <p>No API keys or OAuth clients.</p>
@@ -129,8 +132,8 @@
       {/each}
     </section>
   </main>
-  {#if creating}
-    <GrantCreate onDismiss={() => creating = false} onRefresh={refresh} {onExpired} />
+  {#if editor}
+    <GrantDialog grant={editor === 'new' ? undefined : editor} onDismiss={() => editor = null} onRefresh={refresh} {onExpired} />
   {/if}
 </div>
 
@@ -161,6 +164,7 @@
   code { font-size: 13px; }
   dd, .grant > div, .event span { min-width: 0; overflow-wrap: anywhere; }
   .grant { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; }
+  .actions { display: flex; gap: 8px; }
   [role=alert] { color: #ffadad; }
   button, .dashboard :global(.copy-btn) {
     border: 1px solid #424349; background: #202124; color: inherit; box-shadow: none;
@@ -177,6 +181,6 @@
     .row, .event { grid-template-columns: 1fr; gap: 6px; }
     dt { font-size: 13px; }
     .grant { grid-template-columns: minmax(0,1fr) auto; gap: 6px 12px; }
-    .grant button { grid-column: 2; grid-row: 1 / 3; }
+    .actions { grid-column: 2; grid-row: 1 / 3; }
   }
 </style>

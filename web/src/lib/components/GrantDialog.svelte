@@ -1,20 +1,22 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { createGrant, errorMessage, isAuthError } from '../api';
-  import { DEFAULT_PERMISSIONS, PERMISSIONS, type Permission } from '../permissions';
+  import { onMount, untrack } from 'svelte';
+  import { createGrant, editGrant, errorMessage, isAuthError, type Grant } from '../api';
+  import { DEFAULT_PERMISSIONS, PERMISSIONS } from '../permissions';
   import CopyButton from './CopyButton.svelte';
 
   interface Props {
+    grant?: Grant;
     onDismiss: () => void;
     onRefresh: () => Promise<void>;
     onExpired: () => void;
   }
 
-  let { onDismiss, onRefresh, onExpired }: Props = $props();
+  let { grant, onDismiss, onRefresh, onExpired }: Props = $props();
   let dialog: HTMLDialogElement;
-  let name = $state('');
-  let folder = $state('/');
-  let permissions = $state<Permission[]>([...DEFAULT_PERMISSIONS]);
+  const initial = untrack(() => grant);
+  let name = $state(initial?.name ?? '');
+  let folder = $state(initial?.folder || '/');
+  let permissions = $state([...(initial?.permissions ?? DEFAULT_PERMISSIONS)]);
   let key = $state('');
   let error = $state('');
   let busy = $state(false);
@@ -26,9 +28,11 @@
     if (busy || key) return;
     busy = true;
     try {
-      const result = await createGrant({ name: name.trim(), folder: folder.trim(), permissions });
-      key = result.key;
+      const input = { name: name.trim(), folder: folder.trim(), permissions };
+      if (grant) await editGrant({ id: grant.id, ...input });
+      else key = (await createGrant(input)).key;
       await onRefresh();
+      if (grant) dialog.close();
     } catch (err) {
       if (isAuthError(err)) onExpired();
       else error = errorMessage(err);
@@ -46,8 +50,12 @@
     <footer><CopyButton value={key} label="Copy key" /><button class="primary" onclick={() => dialog.close()}>Done</button></footer>
   {:else}
     <form onsubmit={submit}>
-      <h2 id="title">New API key</h2>
-      <label>Name<input required maxlength="100" bind:value={name} /></label>
+      <h2 id="title">{grant ? 'Edit client access' : 'New API key'}</h2>
+      {#if grant?.kind === 'OAuth'}
+        <p>OAuth client · {name}</p>
+      {:else}
+        <label>Name<input required maxlength="100" bind:value={name} /></label>
+      {/if}
       <label>Folder<input required bind:value={folder} aria-describedby="scope" /></label>
       <p id="scope">Use / for the whole vault or a path such as Projects/Work.</p>
       <fieldset>
@@ -59,7 +67,7 @@
       {#if error}<p role="alert">{error}</p>{/if}
       <footer>
         <button type="button" disabled={busy} onclick={() => dialog.close()}>Cancel</button>
-        <button class="primary" disabled={busy || !permissions.length || !name.trim() || !folder.trim()}>{busy ? 'Creating…' : 'Create key'}</button>
+        <button class="primary" disabled={busy || !permissions.length || !name.trim() || !folder.trim()}>{grant ? (busy ? 'Saving…' : 'Save changes') : (busy ? 'Creating…' : 'Create key')}</button>
       </footer>
     </form>
   {/if}
