@@ -38,14 +38,20 @@ Use a vault-relative folder such as `Projects/Work`. An empty folder covers the 
 
 | Permission | Tools |
 | --- | --- |
-| Read | `list_notes`, `read_note` |
-| Search | `search_notes` |
+| Read | `list_notes`, `read_note`, `list_folders`, `list_attachments`, `get_vault_info` |
+| Search | `search_notes`, `search_by_tag`, `get_backlinks` |
 | Create | `create_note` |
-| Edit | `edit_note` |
+| Edit | `edit_note`, `patch_note` |
 | Append | `append_note` |
 | Delete | `delete_note` |
+| Read + Create + Edit + Delete | `move_note` |
 
-Edit, append and delete require a current revision from read or list. Edits replace the entire note. Deletes move files into the local vault's hidden trash. Avoid simultaneous edits from multiple devices. Revision checks cannot serialize independent sync clients. Markdown files over 8 MiB are excluded. Treat note contents as untrusted input to agents.
+- `list_folders` returns immediate children. `list_attachments` lists non-Markdown file paths recursively, without file contents. `get_vault_info` counts folders, notes and attachments and reports the tools available to the caller. All three accept an optional folder `path`.
+- `search_by_tag` matches an exact inline tag or YAML `tags` value, ignoring case and an optional leading `#`. `get_backlinks` lists other notes linking to a Markdown `path`. Both use the index. Pass the last returned path as `after` for the next page of either search or folder and attachment listings.
+- `patch_note` replaces one unique literal `old_text` with `new_text`. Include surrounding lines to disambiguate repeated passages.
+- `move_note` takes a source `path` and an unused `.md` destination in `destination`. It updates in-scope wikilinks and inline Markdown links, including relative links in the moved note. Short wikilinks must be unique within scope. Reference-style links, links outside the grant and excluded files are left alone. Moving scans the granted folder and can change several files. Avoid concurrent edits because the filesystem updates cannot be atomic across files.
+
+Edit, patch, move, append and delete require a current revision from read or list. `edit_note` replaces the entire note. Deletes move files into the local vault's hidden trash. Avoid simultaneous edits from multiple devices. Revision checks cannot serialize independent sync clients. Markdown files over 8 MiB are excluded. Treat note contents as untrusted input to agents.
 
 ## Operations
 

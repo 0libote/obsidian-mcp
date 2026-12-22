@@ -1,3 +1,7 @@
+mod browse;
+mod metadata;
+mod move_note;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -753,8 +757,32 @@ fn call_root(
 ) -> Result<Value, String> {
     ensure_root(root)?;
     validate_folder(folder)?;
-    let obj = args_object(args)?;
+    let empty = json!({});
+    let obj = args_object(if args.is_null() { &empty } else { args })?;
     match name {
+        "list_folders" | "list_attachments" | "get_vault_info" => {
+            browse::browse(root, folder, name, obj)
+        }
+        "get_backlinks" | "search_by_tag" => metadata::search(db, folder, name, obj),
+        "move_note" => move_note::move_note(db, root, folder, obj),
+        "patch_note" => {
+            let path = arg_str(obj, "path")?;
+            let old = arg_str(obj, "old_text")?;
+            let new = arg_str(obj, "new_text")?;
+            let (_, current, _) = verify_revision(root, path, folder, arg_str(obj, "revision")?)?;
+            if old.is_empty()
+                || current.find(old).is_none()
+                || current.find(old) != current.rfind(old)
+            {
+                return Err("old_text must match exactly once".into());
+            }
+            let mut edit = obj.clone();
+            edit.insert(
+                "content".into(),
+                Value::String(current.replacen(old, new, 1)),
+            );
+            edit_note(db, root, folder, &edit)
+        }
         "list_notes" | "list" | "list_files" => list_notes(db, folder, obj),
         "read_note" | "read" | "read_file" | "get_note" => read_note(root, folder, obj),
         "search_notes" | "search" | "search_files" => search_notes(db, folder, obj),
@@ -775,7 +803,83 @@ pub fn call(db: &Connection, folder: &str, name: &str, args: &Value) -> Result<V
 }
 
 pub fn tools() -> Vec<(&'static str, Value)> {
+    let page =
+        json!({"after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}});
+    let mut folders = page.clone();
+    folders["path"] = json!({"type":"string","description":"Vault-relative folder. Defaults to the granted folder."});
+    let mut backlinks = page.clone();
+    backlinks["path"] = json!({"type":"string"});
+    let mut tags = page;
+    tags["tag"] = json!({"type":"string"});
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+        json!({
+            "name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
+        })
+    };
     vec![
+        (
+            "read",
+            tool(
+                "list_folders",
+                "List immediate child folders.",
+                folders.clone(),
+                &[],
+            ),
+        ),
+        (
+            "read",
+            tool(
+                "list_attachments",
+                "List non-Markdown file paths recursively.",
+                folders,
+                &[],
+            ),
+        ),
+        (
+            "read",
+            tool(
+                "get_vault_info",
+                "Count scoped notes, folders and attachments and list available tools.",
+                json!({"path":{"type":"string","description":"Optional folder within scope."}}),
+                &[],
+            ),
+        ),
+        (
+            "search",
+            tool(
+                "get_backlinks",
+                "List notes linking to a vault-relative Markdown path.",
+                backlinks,
+                &["path"],
+            ),
+        ),
+        (
+            "search",
+            tool(
+                "search_by_tag",
+                "Find exact inline or frontmatter tags, ignoring case and optional leading #.",
+                tags,
+                &["tag"],
+            ),
+        ),
+        (
+            "edit",
+            tool(
+                "patch_note",
+                "Replace a single unique literal passage at the given revision.",
+                json!({"path":{"type":"string"},"revision":{"type":"string"},"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}}),
+                &["path", "revision", "old_text", "new_text"],
+            ),
+        ),
+        (
+            "edit",
+            tool(
+                "move_note",
+                "Move a note to an unused vault-relative .md destination and update in-scope wiki and inline Markdown links.",
+                json!({"path":{"type":"string"},"revision":{"type":"string"},"destination":{"type":"string"}}),
+                &["path", "revision", "destination"],
+            ),
+        ),
         (
             "read",
             json!({
@@ -1020,11 +1124,123 @@ mod tests {
         }
     }
 
+    #[test]
+    fn failed_move_restores_files_and_index() {
+        let (db, tmp) = setup();
+        let root = &tmp.root;
+        fs::write(root.join("A.md"), "original").unwrap();
+        fs::write(root.join("B.md"), "[[A]]").unwrap();
+        reindex_root(&db, root).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_move BEFORE DELETE ON notes WHEN old.path='A.md'
+            BEGIN SELECT raise(ABORT, 'simulated failure'); END;",
+        )
+        .unwrap();
+        let err = call_root(
+            &db,
+            root,
+            "",
+            "move_note",
+            &json!({"path":"A.md","destination":"C.md","revision":revision(b"original")}),
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated failure"), "{err}");
+        assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), "original");
+        assert_eq!(fs::read_to_string(root.join("B.md")).unwrap(), "[[A]]");
+        assert!(!root.join("C.md").exists());
+        assert_eq!(
+            call_root(&db, root, "", "get_backlinks", &json!({"path":"A.md"})).unwrap()["notes"],
+            json!(["B.md"])
+        );
+    }
     fn setup() -> (Connection, TempVault) {
         let tmp = TempVault::new();
         let conn = Connection::open_in_memory().unwrap();
         init_root(&conn, &tmp.root).unwrap();
         (conn, tmp)
+    }
+
+    #[test]
+    fn scoped_metadata_and_link_preserving_move() {
+        let (db, tmp) = setup();
+        let root = &tmp.root;
+        fs::create_dir(root.join("Work")).unwrap();
+        let original =
+            "---\r\ntitle: Note\r\ntags:\r\n  - Rust\r\n  - team/docs\r\n---\r\n[other](Other.md)";
+        let incoming =
+            "[[Note#Heading|alias]] ![[Work/Note]] [see](Note.md#part) `[[Note]]` #rust #rusty";
+        fs::write(root.join("Work/Note.md"), original).unwrap();
+        fs::write(root.join("Work/Other.md"), incoming).unwrap();
+        fs::write(root.join("Private.md"), incoming).unwrap();
+        reindex_root(&db, root).unwrap();
+        let call = |name, args| call_root(&db, root, "Work", name, &args);
+        assert_eq!(
+            call("search_by_tag", json!({"tag":"#RuSt"})).unwrap()["count"],
+            2
+        );
+        assert_eq!(
+            call("search_by_tag", json!({"tag":"team/docs"})).unwrap()["count"],
+            1
+        );
+        assert_eq!(
+            call("get_backlinks", json!({"path":"Work/Note.md"})).unwrap()["notes"],
+            json!(["Work/Other.md"])
+        );
+        let args = json!({"path":"Work/Note.md","revision":revision(original.as_bytes()),"destination":"Work/Sub/New Name.md"});
+        for bad in ["Work/Other.md", "Elsewhere.md", "Work/../Bad.md"] {
+            let mut bad_args = args.clone();
+            bad_args["destination"] = json!(bad);
+            assert!(call("move_note", bad_args).is_err());
+        }
+        let mut stale = args.clone();
+        stale["revision"] = json!("old");
+        assert!(call("move_note", stale).is_err());
+        let result = call("move_note", args).unwrap();
+        assert_eq!(result["updated_backlinks"], 1);
+        assert!(!root.join("Work/Note.md").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("Work/Other.md")).unwrap(),
+            "[[Work/Sub/New Name#Heading|alias]] ![[Work/Sub/New Name]] [see](Sub/New%20Name.md#part) `[[Note]]` #rust #rusty"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Private.md")).unwrap(),
+            incoming
+        );
+        assert!(
+            fs::read_to_string(root.join("Work/Sub/New Name.md"))
+                .unwrap()
+                .ends_with("[other](../Other.md)")
+        );
+        assert_eq!(
+            call("get_backlinks", json!({"path":"Work/Sub/New Name.md"})).unwrap()["count"],
+            1
+        );
+    }
+
+    #[test]
+    fn patch_requires_unique_match_and_current_revision() {
+        let (db, tmp) = setup();
+        let text = "aaa\n# Title\nbody";
+        fs::write(tmp.root.join("A.md"), text).unwrap();
+        let patch = |old, rev| {
+            call_root(
+                &db,
+                &tmp.root,
+                "",
+                "patch_note",
+                &json!({"path":"A.md","old_text":old,"new_text":"updated","revision":rev}),
+            )
+        };
+        let rev = revision(text.as_bytes());
+        for invalid in ["", "aa", "absent"] {
+            assert!(patch(invalid, &rev).is_err());
+        }
+        patch("body", &rev).unwrap();
+        assert!(patch("Title", &rev).is_err());
+        assert_eq!(
+            fs::read_to_string(tmp.root.join("A.md")).unwrap(),
+            "aaa\n# Title\nupdated"
+        );
     }
 
     #[test]
@@ -1034,7 +1250,8 @@ mod tests {
         assert_eq!(
             perms,
             vec![
-                "read", "read", "search", "create", "edit", "append", "delete"
+                "read", "read", "read", "search", "search", "edit", "edit", "read", "read",
+                "search", "create", "edit", "append", "delete"
             ]
         );
         for (_, def) in listed {

@@ -28,8 +28,12 @@ impl Grant {
     fn tools(&self) -> impl Iterator<Item = V> {
         vault::tools()
             .into_iter()
-            .filter(|(permission, _)| {
+            .filter(|(permission, tool)| {
                 self.permissions.iter().any(|p| p == permission)
+                    && (field(tool, "name") != "move_note"
+                        || ["read", "create", "delete"]
+                            .iter()
+                            .all(|required| self.permissions.iter().any(|p| p == required)))
                     && (matches!(*permission, "read" | "search") || sync::writable())
             })
             .map(|(_, tool)| tool)
@@ -65,7 +69,12 @@ impl ServerHandler for Client {
             if !grant.tools().any(|t| field(&t, "name") == name) {
                 return Err(denied());
             }
-            let result = vault::call(&db, &grant.folder, name, &json!(request.arguments));
+            let mut result = vault::call(&db, &grant.folder, name, &json!(request.arguments));
+            if name == "get_vault_info"
+                && let Ok(info) = &mut result
+            {
+                info["tools"] = V::Array(grant.tools().map(|t| t["name"].clone()).collect());
+            }
             audit(
                 &db,
                 &format!(

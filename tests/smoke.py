@@ -76,7 +76,11 @@ def exercise(root):
     assert "result" in result, result
     tools = rpc(key, "tools/list", {})["result"]["tools"]
     assert "read_note" in [tool["name"] for tool in tools], tools
-    assert not any("delete" in tool["name"] for tool in tools)
+    names = {tool["name"] for tool in tools}
+    assert {"list_folders", "list_attachments", "get_backlinks", "search_by_tag", "get_vault_info"} <= names
+    assert not names.intersection({"move_note", "patch_note", "delete_note"})
+    info = rpc(key, "tools/call", {"name": "get_vault_info"})["result"]["structuredContent"]
+    assert info["notes"] == 1 and set(info["tools"]) == names, info
     for path in ["Private.md", "Work/../Private.md", "Work/link.md", "Work/Note.md"]:
         result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": path}})
         assert "classified" not in str(result), result
@@ -135,6 +139,17 @@ def simulate_sync(root):
     params["arguments"]["path"] = "Forbidden.md"
     rpc(key, "tools/call", params)
     assert not (root / "vault/Forbidden.md").exists()
+    grant["permissions"] = ["read", "create", "edit"]
+    editor = call("/api/grants", grant, opener=web)["key"]
+    names = {tool["name"] for tool in rpc(editor, "tools/list", {})["result"]["tools"]}
+    assert "patch_note" in names and "move_note" not in names
+    move = {"name": "move_note", "arguments": {"path": "Work/Draft.md", "destination": "Work/Final.md",
+            "revision": result["result"]["structuredContent"]["revision"]}}
+    assert "error" in rpc(editor, "tools/call", move)
+    grant["permissions"].append("delete")
+    mover = call("/api/grants", grant, opener=web)["key"]
+    moved = rpc(mover, "tools/call", move)
+    assert (root / "vault/Work/Final.md").read_text() == "new", moved
 
 
 with tempfile.TemporaryDirectory() as tmp:
