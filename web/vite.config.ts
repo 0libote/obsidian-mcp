@@ -6,5 +6,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    // Keep font and asset URLs on this origin; the server's CSP only allows 'self' for fonts.
+    assetsInlineLimit: 0,
   },
 });

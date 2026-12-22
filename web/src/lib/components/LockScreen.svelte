@@ -719,7 +719,10 @@
     }
 
     .command code {
-      font-size: 10.75px;
+      font-size: 10.25px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
     }
 
     .lock-footer {
