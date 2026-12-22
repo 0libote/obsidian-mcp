@@ -1,0 +1,1295 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rand::RngCore;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use walkdir::WalkDir;
+
+const MAX_NOTE: u64 = 8 * 1024 * 1024;
+const VAULT_DIR: &str = "vault";
+const TRASH_DIR: &str = ".trash";
+
+fn db_err(e: impl std::fmt::Display) -> String {
+    format!("vault database error: {e}")
+}
+
+fn rev_err(e: impl std::fmt::Display) -> String {
+    format!("vault error: {e}")
+}
+
+fn revision(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mtime_nanos(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let rand = rand::rng().next_u64();
+    format!("{nanos:x}-{rand:016x}")
+}
+
+fn ensure_root(root: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(root) {
+        if meta.file_type().is_symlink() {
+            return Err("vault root must not be a symlink".to_string());
+        }
+        if !meta.is_dir() {
+            return Err("vault root is not a directory".to_string());
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(root).map_err(rev_err)?;
+    let meta = fs::symlink_metadata(root).map_err(rev_err)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("vault root is not a safe directory".to_string());
+    }
+    Ok(())
+}
+
+fn validate_segments(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{what} must not be empty"));
+    }
+    if value.contains('\0') || value.contains('\\') {
+        return Err(format!("{what} contains invalid characters"));
+    }
+    if value.starts_with('/') || value.ends_with('/') {
+        return Err(format!("{what} must not start or end with a slash"));
+    }
+    for seg in value.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+            return Err(format!("{what} contains a disallowed path segment"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_folder(folder: &str) -> Result<(), String> {
+    if folder.is_empty() {
+        return Ok(());
+    }
+    validate_segments(folder, "folder")
+}
+
+fn validate_note_path(path: &str, folder: &str) -> Result<(), String> {
+    validate_segments(path, "path")?;
+    if !path.to_ascii_lowercase().ends_with(".md") {
+        return Err("only Markdown (.md) files are supported".to_string());
+    }
+    if !folder.is_empty() && !path.starts_with(&format!("{folder}/")) {
+        return Err("path is outside the allowed folder scope".to_string());
+    }
+    Ok(())
+}
+
+fn normalize_rel(path: &str) -> Result<PathBuf, String> {
+    let mut out = PathBuf::new();
+    for seg in path.split('/') {
+        out.push(seg);
+    }
+    for comp in out.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err("invalid relative path".to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn path_is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("md"))
+        .unwrap_or(false)
+}
+
+fn relative_string(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Verify every component of a vault-relative path has no symlinks and follows
+/// the expected directory/file shape. Missing components are allowed only when
+/// `allow_missing` is true.
+fn check_components(root: &Path, rel: &Path, allow_missing: bool) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        let Component::Normal(name) = comp else {
+            return Err("invalid relative path".to_string());
+        };
+        cur.push(name);
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("symlinks are not allowed in the vault".to_string());
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err("path component is not a directory".to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if allow_missing {
+                    return Ok(());
+                }
+                return Err("path does not exist".to_string());
+            }
+            Err(e) => return Err(rev_err(e)),
+        }
+    }
+    Ok(())
+}
+
+fn checked_existing_file(root: &Path, rel: &Path) -> Result<PathBuf, String> {
+    check_components(root, rel, false)?;
+    let full = root.join(rel);
+    let meta = fs::symlink_metadata(&full).map_err(rev_err)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("path is not a regular file".to_string());
+    }
+    let canon_root = fs::canonicalize(root).map_err(rev_err)?;
+    let canon_full = fs::canonicalize(&full).map_err(rev_err)?;
+    if !canon_full.starts_with(&canon_root) {
+        return Err("path escapes the vault".to_string());
+    }
+    Ok(full)
+}
+
+fn ensure_parent_dirs(root: &Path, rel: &Path) -> Result<(), String> {
+    let parent = rel
+        .parent()
+        .ok_or_else(|| "path has no parent folder".to_string())?;
+    let mut cur = root.to_path_buf();
+    for comp in parent.components() {
+        let Component::Normal(name) = comp else {
+            return Err("invalid relative path".to_string());
+        };
+        cur.push(name);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("symlinks are not allowed in the vault".to_string());
+                }
+                if !meta.is_dir() {
+                    return Err("path parent is not a directory".to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(rev_err)?;
+            }
+            Err(e) => return Err(rev_err(e)),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_trash(root: &Path) -> Result<PathBuf, String> {
+    let trash = root.join(TRASH_DIR);
+    match fs::symlink_metadata(&trash) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("trash path is not a safe directory".to_string());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&trash).map_err(rev_err)?;
+        }
+        Err(e) => return Err(rev_err(e)),
+    }
+    Ok(trash)
+}
+
+fn atomic_write(root: &Path, rel: &Path, bytes: &[u8], must_not_exist: bool) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_NOTE {
+        return Err("Note exceeds 8 MiB".into());
+    }
+    ensure_parent_dirs(root, rel)?;
+    let target = root.join(rel);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if must_not_exist {
+                return Err("note already exists".to_string());
+            }
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("target is not a regular file".to_string());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !must_not_exist {
+                return Err("note does not exist".to_string());
+            }
+        }
+        Err(e) => return Err(rev_err(e)),
+    }
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| "path has no parent folder".to_string())?;
+    let tmp = parent.join(format!(".tmp-{}", unique_suffix()));
+    let write_result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)
+            .map_err(rev_err)?;
+        file.write_all(bytes).map_err(rev_err)?;
+        file.sync_all().map_err(rev_err)?;
+        if must_not_exist {
+            fs::hard_link(&tmp, &target).map_err(rev_err)?;
+            let _ = fs::remove_file(&tmp);
+        } else {
+            fs::rename(&tmp, &target).map_err(rev_err)?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_result
+}
+
+fn scan_markdown_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let ft = e.file_type();
+            if ft.is_symlink() {
+                return false;
+            }
+            let hidden = e
+                .file_name()
+                .to_str()
+                .map(|n| n.starts_with('.'))
+                .unwrap_or(true);
+            !hidden
+        })
+    {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !path_is_markdown(path) {
+            continue;
+        }
+        if let Some(rel) = relative_string(root, path)
+            && validate_note_path(&rel, "").is_ok()
+        {
+            files.push((rel, path.to_path_buf()));
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
+fn init_schema(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notes (
+            path TEXT PRIMARY KEY NOT NULL,
+            content TEXT NOT NULL,
+            hash TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            mtime INTEGER NOT NULL
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+            content, content='notes', content_rowid='rowid',
+            tokenize = 'unicode61'
+        );
+        CREATE TRIGGER IF NOT EXISTS notes_insert AFTER INSERT ON notes BEGIN
+            INSERT INTO notes_fts(rowid, content) VALUES(new.rowid, new.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS notes_delete AFTER DELETE ON notes BEGIN
+            INSERT INTO notes_fts(notes_fts,rowid,content) VALUES('delete',old.rowid,old.content);
+        END;
+        CREATE TRIGGER IF NOT EXISTS notes_update AFTER UPDATE OF content ON notes BEGIN
+            INSERT INTO notes_fts(notes_fts,rowid,content) VALUES('delete',old.rowid,old.content);
+            INSERT INTO notes_fts(rowid, content) VALUES(new.rowid, new.content);
+        END;",
+    )
+    .map_err(db_err)
+}
+
+fn init_root(db: &Connection, root: &Path) -> Result<(), String> {
+    ensure_root(root)?;
+    ensure_trash(root)?;
+    init_schema(db)
+}
+
+pub fn init(db: &Connection) -> Result<(), String> {
+    init_root(db, Path::new(VAULT_DIR))
+}
+
+fn index_note_row(
+    db: &Connection,
+    path: &str,
+    content: &str,
+    hash: &str,
+    size: i64,
+    mtime: i64,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO notes(path, content, hash, size, mtime)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(path) DO UPDATE SET
+            content = excluded.content,
+            hash = excluded.hash,
+            size = excluded.size,
+            mtime = excluded.mtime",
+        params![path, content, hash, size, mtime],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn remove_note_row(db: &Connection, path: &str) -> Result<(), String> {
+    db.execute("DELETE FROM notes WHERE path = ?1", params![path])
+        .map_err(db_err)?;
+    Ok(())
+}
+
+fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
+    ensure_root(root)?;
+    let files = scan_markdown_files(root)?;
+
+    db.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+    let result = (|| -> Result<(), String> {
+        let existing: HashMap<String, (String, i64, i64)> = if full {
+            db.execute_batch("DELETE FROM notes;").map_err(db_err)?;
+            HashMap::new()
+        } else {
+            let mut stmt = db
+                .prepare("SELECT path, hash, size, mtime FROM notes")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (path, hash, size, mtime) = row.map_err(db_err)?;
+                map.insert(path, (hash, size, mtime));
+            }
+            map
+        };
+
+        let mut seen: HashSet<String> = HashSet::new();
+        for (rel, full_path) in files {
+            let meta = match fs::symlink_metadata(&full_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_NOTE {
+                continue;
+            }
+            let size = meta.len() as i64;
+            let mtime = mtime_nanos(&meta);
+            if !full
+                && let Some((_, old_size, old_mtime)) = existing.get(&rel)
+                && *old_size == size
+                && *old_mtime == mtime
+            {
+                seen.insert(rel);
+                continue;
+            }
+            let bytes = match fs::read(&full_path) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let hash = revision(&bytes);
+            let content = String::from_utf8_lossy(&bytes).into_owned();
+            seen.insert(rel.clone());
+            if let Some((old_hash, _, _)) = existing.get(&rel)
+                && old_hash == &hash
+            {
+                db.execute(
+                    "UPDATE notes SET content = ?1, size = ?2, mtime = ?3 WHERE path = ?4",
+                    params![content, size, mtime, rel],
+                )
+                .map_err(db_err)?;
+                continue;
+            }
+            index_note_row(db, &rel, &content, &hash, size, mtime)?;
+        }
+
+        for old_path in existing.keys() {
+            if !seen.contains(old_path) {
+                remove_note_row(db, old_path)?;
+            }
+        }
+        Ok(())
+    })();
+
+    match result {
+        Ok(()) => db.execute_batch("COMMIT").map_err(db_err),
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn reindex_root(db: &Connection, root: &Path) -> Result<(), String> {
+    sync_index(db, root, true)
+}
+
+pub fn reindex(db: &Connection) -> Result<(), String> {
+    reindex_root(db, Path::new(VAULT_DIR))
+}
+
+pub fn count(db: &Connection) -> usize {
+    db.query_row("SELECT COUNT(*) FROM notes", [], |row| row.get::<_, i64>(0))
+        .map(|n| n.max(0) as usize)
+        .unwrap_or(0)
+}
+
+fn args_object(args: &Value) -> Result<&serde_json::Map<String, Value>, String> {
+    args.as_object()
+        .ok_or_else(|| "tool arguments must be a JSON object".to_string())
+}
+
+fn arg_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a str, String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing or invalid string argument `{key}`"))
+}
+
+fn optional_limit(obj: &serde_json::Map<String, Value>, default: usize, max: usize) -> usize {
+    obj.get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| (v as usize).clamp(1, max))
+        .unwrap_or(default)
+}
+
+fn read_existing(
+    root: &Path,
+    rel_path: &str,
+    folder: &str,
+) -> Result<(PathBuf, Vec<u8>, String), String> {
+    validate_note_path(rel_path, folder)?;
+    let rel = normalize_rel(rel_path)?;
+    let full = checked_existing_file(root, &rel)?;
+    if fs::metadata(&full).map_err(rev_err)?.len() > MAX_NOTE {
+        return Err("Note exceeds 8 MiB".into());
+    }
+    let bytes = fs::read(&full).map_err(rev_err)?;
+    let rev = revision(&bytes);
+    Ok((full, bytes, rev))
+}
+
+fn index_written_file(
+    db: &Connection,
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> Result<(), String> {
+    let full = root.join(normalize_rel(rel_path)?);
+    let meta = fs::metadata(&full).map_err(rev_err)?;
+    let bytes = content.as_bytes();
+    index_note_row(
+        db,
+        rel_path,
+        content,
+        &revision(bytes),
+        bytes.len() as i64,
+        mtime_nanos(&meta),
+    )
+}
+
+fn list_notes(
+    db: &Connection,
+    folder: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let limit = optional_limit(args, 50, 200);
+    let after = args.get("after").and_then(Value::as_str).unwrap_or("");
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    let mut stmt=db.prepare_cached("SELECT path,size,mtime,hash FROM notes WHERE path>=?1 AND path>?2 AND (?1='' OR path<?3) ORDER BY path LIMIT ?4").map_err(db_err)?;
+    let rows=stmt.query_map(params![prefix,after,format!("{folder}0"),limit as i64],|r|Ok(json!({"path":r.get::<_,String>(0)?,"size":r.get::<_,i64>(1)?,"mtime":r.get::<_,i64>(2)?,"revision":r.get::<_,String>(3)?}))).map_err(db_err)?;
+    let notes = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+    Ok(json!({"folder":folder,"count":notes.len(),"notes":notes}))
+}
+
+fn read_note(
+    root: &Path,
+    folder: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let path = arg_str(args, "path")?;
+    let (full, bytes, rev) = read_existing(root, path, folder)?;
+    let content = String::from_utf8(bytes).map_err(|_| "note is not valid UTF-8".to_string())?;
+    let meta = fs::metadata(&full).map_err(rev_err)?;
+    Ok(json!({
+        "path": path,
+        "content": content,
+        "revision": rev,
+        "size": meta.len(),
+        "mtime": mtime_nanos(&meta),
+    }))
+}
+
+fn build_fts_query(query: &str) -> String {
+    let tokens: Vec<String> = query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\""))
+        .collect();
+    tokens.join(" AND ")
+}
+
+fn search_notes(
+    db: &Connection,
+    folder: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    validate_folder(folder)?;
+    let query = arg_str(args, "query")?;
+    let limit = optional_limit(args, 20, 100);
+    if query.len() > 512 {
+        return Err("Query too long".into());
+    }
+    let match_query = build_fts_query(query);
+    if match_query.is_empty() {
+        return Ok(json!({ "query": query, "results": [], "count": 0 }));
+    }
+
+    let mut stmt = db
+        .prepare(
+            "SELECT n.path,
+                    snippet(notes_fts, 0, '[', ']', '...', 16),
+                    bm25(notes_fts)
+             FROM notes_fts
+             JOIN notes n ON n.rowid = notes_fts.rowid
+             WHERE notes_fts MATCH ?1
+               AND (?2 = '' OR substr(n.path, 1, length(?2) + 1) = ?2 || '/')
+             ORDER BY bm25(notes_fts)
+             LIMIT ?3",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![match_query, folder, limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(db_err)?;
+    let mut results = Vec::new();
+    for row in rows {
+        let (path, snippet, score) = row.map_err(db_err)?;
+        results.push(json!({
+            "path": path,
+            "snippet": snippet,
+            "score": score,
+        }));
+    }
+    let count = results.len();
+    Ok(json!({
+        "query": query,
+        "folder": folder,
+        "results": results,
+        "count": count,
+    }))
+}
+
+fn create_note(
+    db: &Connection,
+    root: &Path,
+    folder: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let path = arg_str(args, "path")?;
+    validate_note_path(path, folder)?;
+    let content = match args.get("content") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err("argument `content` must be a string".to_string()),
+        None => "",
+    };
+    let rel = normalize_rel(path)?;
+    atomic_write(root, &rel, content.as_bytes(), true)?;
+    index_written_file(db, root, path, content)?;
+    Ok(json!({
+        "path": path,
+        "revision": revision(content.as_bytes()),
+        "created": true,
+    }))
+}
+
+fn verify_revision(
+    root: &Path,
+    path: &str,
+    folder: &str,
+    expected: &str,
+) -> Result<(PathBuf, String, String), String> {
+    let (full, bytes, rev) = read_existing(root, path, folder)?;
+    let content = String::from_utf8(bytes).map_err(|_| "note is not valid UTF-8".to_string())?;
+    if rev != expected {
+        return Err(format!(
+            "revision mismatch: expected {expected}, current revision is {rev}"
+        ));
+    }
+    Ok((full, content, rev))
+}
+
+fn edit_note(
+    db: &Connection,
+    root: &Path,
+    folder: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let path = arg_str(args, "path")?;
+    let content = arg_str(args, "content")?;
+    let expected = arg_str(args, "revision")?;
+    validate_note_path(path, folder)?;
+    let (_full, _current, _rev) = verify_revision(root, path, folder, expected)?;
+    let rel = normalize_rel(path)?;
+    atomic_write(root, &rel, content.as_bytes(), false)?;
+    index_written_file(db, root, path, content)?;
+    Ok(json!({
+        "path": path,
+        "revision": revision(content.as_bytes()),
+        "updated": true,
+    }))
+}
+
+fn append_note(
+    db: &Connection,
+    root: &Path,
+    folder: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let path = arg_str(args, "path")?;
+    let addition = arg_str(args, "content")?;
+    let expected = arg_str(args, "revision")?;
+    validate_note_path(path, folder)?;
+    let (_full, current, _rev) = verify_revision(root, path, folder, expected)?;
+    let mut next = current;
+    next.push_str(addition);
+    let rel = normalize_rel(path)?;
+    atomic_write(root, &rel, next.as_bytes(), false)?;
+    index_written_file(db, root, path, &next)?;
+    Ok(json!({
+        "path": path,
+        "revision": revision(next.as_bytes()),
+        "updated": true,
+        "appended": true,
+    }))
+}
+
+fn delete_note(
+    db: &Connection,
+    root: &Path,
+    folder: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let path = arg_str(args, "path")?;
+    let expected = arg_str(args, "revision")?;
+    validate_note_path(path, folder)?;
+    let (full, _current, _rev) = verify_revision(root, path, folder, expected)?;
+    let trash = ensure_trash(root)?;
+    let file_name = full
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid note filename".to_string())?;
+    let trash_name = format!("{}-{}", unique_suffix(), file_name);
+    let destination = trash.join(&trash_name);
+    fs::rename(&full, &destination).map_err(rev_err)?;
+    remove_note_row(db, path)?;
+    Ok(json!({
+        "path": path,
+        "trashed": format!("{TRASH_DIR}/{trash_name}"),
+        "deleted": true,
+    }))
+}
+
+fn call_root(
+    db: &Connection,
+    root: &Path,
+    folder: &str,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    ensure_root(root)?;
+    validate_folder(folder)?;
+    let obj = args_object(args)?;
+    match name {
+        "list_notes" | "list" | "list_files" => list_notes(db, folder, obj),
+        "read_note" | "read" | "read_file" | "get_note" => read_note(root, folder, obj),
+        "search_notes" | "search" | "search_files" => search_notes(db, folder, obj),
+        "create_note" | "create" | "create_file" | "write_note" => {
+            create_note(db, root, folder, obj)
+        }
+        "edit_note" | "edit" | "update_note" | "write_file" => edit_note(db, root, folder, obj),
+        "append_note" | "append" | "append_to_note" => append_note(db, root, folder, obj),
+        "delete_note" | "delete" | "remove_note" | "delete_file" => {
+            delete_note(db, root, folder, obj)
+        }
+        other => Err(format!("unknown vault tool `{other}`")),
+    }
+}
+
+pub fn call(db: &Connection, folder: &str, name: &str, args: &Value) -> Result<Value, String> {
+    call_root(db, Path::new(VAULT_DIR), folder, name, args)
+}
+
+pub fn tools() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "read",
+            json!({
+                "name": "list_notes",
+                "description": "List Markdown notes in the allowed vault folder scope.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"after":{"type":"string","description":"Last path from previous page"},"limit":{"type":"integer","minimum":1,"maximum":200}},
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        (
+            "read",
+            json!({
+                "name": "read_note",
+                "description": "Read a Markdown note and return its content and revision.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Vault-relative path to a .md note within scope."
+                        }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        (
+            "search",
+            json!({
+                "name": "search_notes",
+                "description": "Full-text search indexed Markdown notes within scope.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Text to search for."
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100,
+                            "default": 20
+                        }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        (
+            "create",
+            json!({
+                "name": "create_note",
+                "description": "Create a new Markdown note atomically within scope.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Vault-relative path to a new .md note within scope."
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Markdown content of the note."
+                        }
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        (
+            "edit",
+            json!({
+                "name": "edit_note",
+                "description": "Replace a note's content if its revision matches.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Vault-relative path to a .md note within scope."
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "New Markdown content."
+                        },
+                        "revision": {
+                            "type": "string",
+                            "description": "Current revision returned by read/list."
+                        }
+                    },
+                    "required": ["path", "content", "revision"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        (
+            "append",
+            json!({
+                "name": "append_note",
+                "description": "Append content to a note if its revision matches.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Vault-relative path to a .md note within scope."
+                        },
+                        "content": {
+                            "type": "string",
+                            "description": "Markdown content to append."
+                        },
+                        "revision": {
+                            "type": "string",
+                            "description": "Current revision returned by read/list."
+                        }
+                    },
+                    "required": ["path", "content", "revision"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+        (
+            "delete",
+            json!({
+                "name": "delete_note",
+                "description": "Move a note to the vault trash if its revision matches.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Vault-relative path to a .md note within scope."
+                        },
+                        "revision": {
+                            "type": "string",
+                            "description": "Current revision returned by read/list."
+                        }
+                    },
+                    "required": ["path", "revision"],
+                    "additionalProperties": false
+                }
+            }),
+        ),
+    ]
+}
+
+pub fn watch(db: Arc<Mutex<Connection>>) {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    let root = fs::canonicalize(VAULT_DIR).unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(4096);
+    let overflow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = overflow.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if matches!(&event,Ok(e) if matches!(e.kind,EventKind::Access(_))) {
+            return;
+        }
+        if tx.try_send(event).is_err() {
+            flag.store(true, std::sync::atomic::Ordering::Release)
+        }
+    })
+    .unwrap();
+    watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+    sync_index(&db.lock().unwrap(), &root, false).unwrap();
+    std::thread::spawn(move || {
+        let _watcher = watcher;
+        loop {
+            let first = rx.recv_timeout(Duration::from_secs(600));
+            let mut reconcile =
+                first.is_err() || overflow.swap(false, std::sync::atomic::Ordering::Acquire);
+            std::thread::sleep(Duration::from_millis(80));
+            let mut paths = HashSet::new();
+            for event in first.into_iter().chain(rx.try_iter().take(4096)) {
+                let Ok(event) = event else {
+                    reconcile = true;
+                    continue;
+                };
+                if event.need_rescan() {
+                    reconcile = true
+                }
+                for path in event.paths {
+                    let Some(rel) = relative_string(&root, &path) else {
+                        continue;
+                    };
+                    if validate_segments(&rel, "path").is_err() {
+                        continue;
+                    }
+                    if path_is_markdown(&path) {
+                        paths.insert(rel);
+                    } else if path.is_dir() || !path.exists() {
+                        reconcile = true;
+                    }
+                }
+            }
+            let Ok(db) = db.lock() else { break };
+            if reconcile {
+                if sync_index(&db, &root, false).is_err() {
+                    eprintln!("Index reconciliation failed")
+                }
+                continue;
+            }
+            for path in paths {
+                let result = match read_existing(&root, &path, "") {
+                    Ok((_, bytes, _)) => {
+                        index_written_file(&db, &root, &path, &String::from_utf8_lossy(&bytes))
+                    }
+                    Err(_) => remove_note_row(&db, &path),
+                };
+                if result.is_err() {
+                    eprintln!("Note indexing failed")
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempVault {
+        root: PathBuf,
+    }
+
+    impl TempVault {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("vault-test-{}", unique_suffix()));
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for TempVault {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn setup() -> (Connection, TempVault) {
+        let tmp = TempVault::new();
+        let conn = Connection::open_in_memory().unwrap();
+        init_root(&conn, &tmp.root).unwrap();
+        (conn, tmp)
+    }
+
+    #[test]
+    fn tools_have_permissions_and_schemas() {
+        let listed = tools();
+        let perms: Vec<&str> = listed.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            perms,
+            vec![
+                "read", "read", "search", "create", "edit", "append", "delete"
+            ]
+        );
+        for (_, def) in listed {
+            assert!(def.get("name").and_then(Value::as_str).is_some());
+            assert!(def.get("description").and_then(Value::as_str).is_some());
+            assert!(def.get("inputSchema").is_some());
+        }
+    }
+
+    #[test]
+    fn reindex_search_scope_and_safety() {
+        let (conn, tmp) = setup();
+        fs::create_dir_all(tmp.root.join("Project/Sub")).unwrap();
+        fs::create_dir_all(tmp.root.join("Other")).unwrap();
+        fs::write(tmp.root.join("Project/One.md"), "alpha beta").unwrap();
+        fs::write(tmp.root.join("Project/Sub/Two.md"), "beta gamma").unwrap();
+        fs::write(tmp.root.join("Other/Three.md"), "alpha delta").unwrap();
+        fs::write(tmp.root.join("Project/.hidden.md"), "alpha hidden").unwrap();
+        fs::write(tmp.root.join("Project/note.txt"), "alpha text").unwrap();
+
+        reindex_root(&conn, &tmp.root).unwrap();
+        assert_eq!(count(&conn), 3);
+
+        let res = call_root(
+            &conn,
+            &tmp.root,
+            "Project",
+            "search_notes",
+            &json!({"query": "beta"}),
+        )
+        .unwrap();
+        let paths: Vec<&str> = res["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&"Project/One.md"));
+        assert!(paths.contains(&"Project/Sub/Two.md"));
+
+        let scoped = call_root(&conn, &tmp.root, "Other", "list_notes", &json!({})).unwrap();
+        assert_eq!(scoped["notes"].as_array().unwrap().len(), 1);
+
+        // Out-of-scope read and traversal are denied.
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "Other",
+                "read_note",
+                &json!({"path": "Project/One.md"})
+            )
+            .is_err()
+        );
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "",
+                "read_note",
+                &json!({"path": "../etc/passwd.md"})
+            )
+            .is_err()
+        );
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "",
+                "read_note",
+                &json!({"path": "Project/.hidden.md"})
+            )
+            .is_err()
+        );
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "",
+                "read_note",
+                &json!({"path": "Project/note.txt"})
+            )
+            .is_err()
+        );
+        assert!(call_root(&conn, &tmp.root, "/Project", "list_notes", &json!({})).is_err());
+    }
+
+    #[test]
+    fn revision_guarded_writes_and_trash() {
+        let (conn, tmp) = setup();
+
+        let created = call_root(
+            &conn,
+            &tmp.root,
+            "Work",
+            "create_note",
+            &json!({"path": "Work/Note.md", "content": "hello"}),
+        )
+        .unwrap();
+        let rev1 = created["revision"].as_str().unwrap().to_string();
+        assert_eq!(count(&conn), 1);
+
+        // Duplicate creation is rejected.
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "Work",
+                "create_note",
+                &json!({"path": "Work/Note.md", "content": "again"})
+            )
+            .is_err()
+        );
+
+        // Stale revision rejected.
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "Work",
+                "edit_note",
+                &json!({"path": "Work/Note.md", "content": "bad", "revision": "wrong"})
+            )
+            .is_err()
+        );
+
+        let edited = call_root(
+            &conn,
+            &tmp.root,
+            "Work",
+            "edit_note",
+            &json!({"path": "Work/Note.md", "content": "hello world", "revision": rev1}),
+        )
+        .unwrap();
+        let rev2 = edited["revision"].as_str().unwrap().to_string();
+
+        let appended = call_root(
+            &conn,
+            &tmp.root,
+            "Work",
+            "append_note",
+            &json!({"path": "Work/Note.md", "content": "!", "revision": rev2}),
+        )
+        .unwrap();
+        let rev3 = appended["revision"].as_str().unwrap().to_string();
+
+        let read = call_root(
+            &conn,
+            &tmp.root,
+            "Work",
+            "read_note",
+            &json!({"path": "Work/Note.md"}),
+        )
+        .unwrap();
+        assert_eq!(read["content"], "hello world!");
+        assert_eq!(read["revision"], rev3);
+
+        // Index updated immediately and searchable.
+        let found = call_root(
+            &conn,
+            &tmp.root,
+            "Work",
+            "search_notes",
+            &json!({"query": "world"}),
+        )
+        .unwrap();
+        assert_eq!(found["results"].as_array().unwrap().len(), 1);
+
+        // Delete is revision guarded and moves to trash.
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "Work",
+                "delete_note",
+                &json!({"path": "Work/Note.md", "revision": rev2})
+            )
+            .is_err()
+        );
+        let deleted = call_root(
+            &conn,
+            &tmp.root,
+            "Work",
+            "delete_note",
+            &json!({"path": "Work/Note.md", "revision": rev3}),
+        )
+        .unwrap();
+        let trashed = deleted["trashed"].as_str().unwrap();
+        assert!(trashed.starts_with(".trash/"));
+        assert!(!tmp.root.join("Work/Note.md").exists());
+        assert!(tmp.root.join(trashed).exists());
+        assert_eq!(count(&conn), 0);
+    }
+
+    #[test]
+    fn incremental_sync_handles_changes_and_deletions() {
+        let (conn, tmp) = setup();
+        fs::write(tmp.root.join("A.md"), "first").unwrap();
+        reindex_root(&conn, &tmp.root).unwrap();
+        assert_eq!(count(&conn), 1);
+
+        fs::write(tmp.root.join("A.md"), "second version").unwrap();
+        fs::write(tmp.root.join("B.md"), "new note").unwrap();
+        sync_index(&conn, &tmp.root, false).unwrap();
+        assert_eq!(count(&conn), 2);
+
+        let read = call_root(&conn, &tmp.root, "", "read_note", &json!({"path": "A.md"})).unwrap();
+        assert_eq!(read["content"], "second version");
+
+        fs::remove_file(tmp.root.join("B.md")).unwrap();
+        reindex_root(&conn, &tmp.root).unwrap();
+        assert_eq!(count(&conn), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_denied_and_not_indexed() {
+        use std::os::unix::fs::symlink;
+
+        let (conn, tmp) = setup();
+        let outside = TempVault::new();
+        fs::write(outside.root.join("secret.md"), "secret alpha").unwrap();
+        fs::write(tmp.root.join("Inside.md"), "inside alpha").unwrap();
+        symlink(outside.root.join("secret.md"), tmp.root.join("Link.md")).unwrap();
+        symlink(&outside.root, tmp.root.join("LinkedDir")).unwrap();
+
+        reindex_root(&conn, &tmp.root).unwrap();
+        assert_eq!(count(&conn), 1);
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "",
+                "read_note",
+                &json!({"path": "Link.md"})
+            )
+            .is_err()
+        );
+        assert!(
+            call_root(&conn, &tmp.root, "", "list_notes", &json!({})).unwrap()["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| n["path"] != "Link.md")
+        );
+        assert!(
+            call_root(
+                &conn,
+                &tmp.root,
+                "",
+                "create_note",
+                &json!({"path": "LinkedDir/New.md", "content": "x"})
+            )
+            .is_err()
+        );
+    }
+}

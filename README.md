@@ -1,5 +1,70 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # Obsidian MCP
 
-Created in [T3 Code](https://t3.codes).
+A single-container MCP server for one Obsidian Sync vault. Rust serves the dashboard and MCP endpoint. Obsidian Headless maintains a local Markdown copy. SQLite FTS5 indexes changes so ordinary tool calls work against local storage.
+
+## Start
+
+Install Docker with Compose, clone the repository and run:
+
+```sh
+docker compose up -d --build
+docker compose exec obsidian-mcp cat /data/owner
+```
+
+Open [localhost:8731](http://localhost:8731) and enter the owner secret. Anyone with this secret can administer the instance. The browser keeps it in session storage until you lock the dashboard or close the tab. Keep it out of AI clients.
+
+The service binds to loopback by default. For remote use, put a trusted HTTPS reverse proxy or tunnel in front of it, preserve the public Host header and set `PUBLIC_URL=https://notes.example.org` in a local `.env` before starting. Never send owner or Sync credentials over unencrypted networks.
+
+## Connect a vault
+
+Back up your vault first. [Obsidian Headless](https://obsidian.md/help/sync/headless) requires an active Sync subscription. Use a dedicated Docker volume. Sharing a directory with another sync process can cause conflicts.
+
+1. Sign in to Obsidian in the dashboard. Include a current MFA code if enabled.
+2. Choose a vault and provide its encryption password if required.
+3. Keep pull-only mode for read-only access. Choose bidirectional sync during setup if clients will need to write. The server disables attachment and configuration sync.
+4. Check that the note count increases. Running means the sync process is alive. It does not guarantee that every remote change has arrived.
+
+A connected installation is bound to one vault. To change vaults, use a new Compose project and volume so grants and notes never carry over. Obsidian credentials are passed through a local pipe to the official CLI. The CLI persists its own session and sync state.
+
+## Connect clients
+
+Use Streamable HTTP at `/mcp` on the same origin as the dashboard.
+
+- **OAuth** — Clients supporting dynamic registration can discover authorization metadata, register a public client and request access using the authorization code flow with S256 PKCE. Check the callback address before approving the folder and permissions. Access tokens last one hour. Refresh tokens rotate and expire after 30 days of inactivity.
+- **API key** — Issue a separate key per client and send it as `Authorization: Bearer <key>`. Keys are displayed once and remain valid until revoked.
+- **Revocation** — Revoke access from the dashboard. Each request checks the current grant. Revoke and reissue to narrow permissions.
+
+Use a vault-relative folder such as `Projects/Work`. An empty folder covers the whole vault. Paths supplied to tools are relative to the vault root. Hidden paths and symbolic links are excluded. Search returns snippets so treat search permission as content access.
+
+| Permission | Tools |
+| --- | --- |
+| Read | `list_notes`, `read_note` |
+| Search | `search_notes` |
+| Create | `create_note` |
+| Edit | `edit_note` |
+| Append | `append_note` |
+| Delete | `delete_note` |
+
+Edit, append and delete require a current revision from read or list. Edits replace the entire note. Deletes move files into the local vault's hidden trash. Avoid simultaneous edits from multiple devices. Revision checks cannot serialize independent sync clients. Markdown files over 8 MiB are excluded. Treat note contents as untrusted input to agents.
+
+## Operations
+
+- Check `/health` for HTTP availability. Inspect the owner dashboard for sync process status and the most recent tool activity. Use reindex to rebuild the local search index.
+- The Docker volume at `/data` holds decrypted notes, the index, grants, owner key, trash and Headless session state. Use encrypted host storage and restrict access to Docker. Sync is not a backup.
+- Stop the service with `docker compose stop` before taking a consistent volume snapshot. Restore the complete volume with the same image and owner UID 1000. Preserve a separate copy of newer notes before restoring.
+- Update with `git pull --ff-only` followed by `docker compose up -d --build`. Keep the volume. Removing it loses local state.
+- Rotate the owner secret by replacing `/data/owner` with a fresh random 32-byte hex string, mode 0600, owned by UID 1000, then restart. Revoke client grants separately.
+
+## Development
+
+Use Rust 1.98, Bun 1.5 and Linux. The production image installs Node 24 for the official CLI. Local tests use a simulated Sync process and temporary data. Leave port 8731 free.
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked
+python3 tests/smoke.py
+(cd web && bun install --frozen-lockfile && bun run check && bun run build)
+```
+
+Independent project. Obsidian and Obsidian Sync are products of their respective owner.

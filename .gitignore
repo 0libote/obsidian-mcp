@@ -1,0 +1,8 @@
+/target
+.env
+/data
+/owner
+/vault
+/state.sqlite*
+web/node_modules
+web/dist

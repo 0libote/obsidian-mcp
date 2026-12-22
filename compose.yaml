@@ -1,0 +1,21 @@
+services:
+  obsidian-mcp:
+    build: .
+    image: obsidian-mcp:local
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${BIND_IP:-127.0.0.1}:8731:8731"
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8731}
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=128m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+volumes:
+  data:

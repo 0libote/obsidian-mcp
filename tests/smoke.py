@@ -1,0 +1,153 @@
+"""Exercise a disposable local server after cargo build."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import signal
+import tempfile
+import time
+from urllib import request, parse, error
+
+origin = "http://localhost:8731"
+
+
+def call(path, data=None, key=None, status=200, form=False):
+    headers = {"Accept": "application/json, text/event-stream"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    if data is not None:
+        if form:
+            data = parse.urlencode(data).encode()
+        else:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(data).encode()
+    try:
+        response = request.urlopen(request.Request(origin + path, data, headers), timeout=5)
+    except error.HTTPError as exc:
+        response = exc
+    body = response.read()
+    assert response.code == status, (path, response.code, body[:300])
+    return json.loads(body) if body.startswith(b"{") else body
+
+
+def rpc(key, method, params, status=200):
+    return call("/mcp", {"jsonrpc": "2.0", "id": 1, "method": method,
+                        "params": params}, key, status)
+
+
+def exercise(root):
+    owner = (root / "owner").read_text().strip()
+    call("/api/status", status=401)
+    call("/mcp", {}, status=401)
+    grants = {"name": "test", "folder": "Work", "permissions": ["read", "search"]}
+    key = call("/api/grants", grants, owner)["key"]
+    result = rpc(key, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                     "clientInfo": {"name": "test", "version": "1"}})
+    assert "result" in result, result
+    tools = rpc(key, "tools/list", {})["result"]["tools"]
+    assert "read_note" in [tool["name"] for tool in tools], tools
+    assert not any("delete" in tool["name"] for tool in tools)
+    for path in ["Private.md", "Work/../Private.md", "Work/link.md", "Work/Note.md"]:
+        result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": path}})
+        assert "classified" not in str(result), result
+        if path == "Work/Note.md":
+            assert "welcome" in str(result), result
+    (root / "vault/Work/New.md").write_text("saffron")
+    for _ in range(50):
+        hits = rpc(key, "tools/call", {"name": "search_notes", "arguments": {"query": "saffron"}})
+        if "Work/New.md" in str(hits):
+            break
+        time.sleep(.1)
+    assert "Work/New.md" in str(hits), hits
+    hits = rpc(key, "tools/call", {"name": "search_notes", "arguments": {"query": "classified"}})
+    assert "Private.md" not in str(hits), hits
+    grant = call("/api/status", key=owner)["grants"][0]
+    call("/api/revoke", {"id": grant["id"]}, owner)
+    rpc(key, "tools/list", {}, 401)
+    redirect = "http://127.0.0.1:9090/callback"
+    client = call("/register", {"redirect_uris": [redirect]}, status=201)["client_id"]
+    verifier = "x" * 64
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().strip("=")
+    common = {"client_id": client, "redirect_uri": redirect, "resource": origin + "/mcp"}
+    query = parse.urlencode(dict(common, response_type="code", state="state",
+                                 code_challenge=challenge, code_challenge_method="S256"))
+    callback = call("/api/approve", dict(grants, query=query), owner)["redirect"]
+    code = parse.parse_qs(parse.urlsplit(callback).query)["code"][0]
+    auth = dict(common, code=code, grant_type="authorization_code", code_verifier=verifier)
+    call("/token", dict(auth, code_verifier="y"*64), status=400, form=True)
+    tokens = call("/token", auth, form=True)
+    call("/token", auth, status=400, form=True)
+    rpc(tokens["access_token"], "tools/list", {})
+    rotated = call("/token", dict(common, grant_type="refresh_token",
+                                  refresh_token=tokens["refresh_token"]), form=True)
+    rpc(tokens["access_token"], "tools/list", {}, 401)
+    rpc(rotated["access_token"], "tools/list", {})
+
+
+def simulate_sync(root):
+    owner = (root / "owner").read_text().strip()
+    credentials = {"email": "test@example.org", "password": "dummy-pass", "mfa": "123456"}
+    assert call("/api/login", credentials, owner)["vaults"] == ["Notes", "Team"]
+    setup = {"vault": "Notes", "password": "vault-secret", "write": True}
+    call("/api/connect", setup, owner)
+    call("/api/connect", setup, owner, 400)
+    assert (root / "sync-mode").read_text() == "bidirectional"
+    for _ in range(50):
+        if "Running" in call("/api/status", key=owner)["sync"]:
+            break
+        time.sleep(.1)
+    grant = {"name": "writer", "folder": "Work", "permissions": ["create"]}
+    key = call("/api/grants", grant, owner)["key"]
+    params = {"name": "create_note", "arguments": {"path": "Work/Draft.md", "content": "new"}}
+    result = rpc(key, "tools/call", params)
+    assert (root / "vault/Work/Draft.md").read_text() == "new", result
+    params["arguments"]["path"] = "Forbidden.md"
+    rpc(key, "tools/call", params)
+    assert not (root / "vault/Forbidden.md").exists()
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    work = root / "vault/Work"
+    work.mkdir(parents=True)
+    (work / "Note.md").write_text("welcome")
+    (root / "vault/Private.md").write_text("classified")
+    (work / "link.md").symlink_to("../Private.md")
+    (root / "node").write_text("""#!/usr/bin/env python3
+import json, sys
+args = json.load(sys.stdin)
+assert "dummy-pass" not in str(sys.argv)
+if args[0] == "login":
+    assert args[-1] == "123456" and "dummy-pass" in args
+elif args[0] == "sync-list-remote":
+    print(json.dumps({"vaults":[{"name":"Notes"}],"shared":[{"name":"Team"}]}))
+elif args[0] == "sync-setup":
+    assert "Notes" in args and "vault-secret" in args
+elif args[0] == "sync-config":
+    assert "bidirectional" in args
+else:
+    sys.exit(1)
+""")
+    (root / "ob").write_text("#!/bin/sh\nexec sleep 60\n")
+    for name in ["node", "ob"]:
+        (root / name).chmod(0o700)
+    server = subprocess.Popen([Path("target/debug/obsidian-mcp").resolve()], cwd=root,
+                              start_new_session=True, env=dict(os.environ, HOME=tmp, PUBLIC_URL=origin, LISTEN_ADDR="127.0.0.1:8731",
+                              PATH=tmp + os.pathsep + os.environ["PATH"]))
+    try:
+        for _ in range(100):
+            assert server.poll() is None
+            try:
+                if (root / "owner").exists() and call("/health") == b"ok":
+                    break
+            except error.URLError:
+                pass
+            time.sleep(.05)
+        exercise(root)
+        simulate_sync(root)
+        print("MCP, scope isolation, revocation and OAuth checks passed")
+    finally:
+        os.killpg(server.pid, signal.SIGTERM)
+        server.wait()
