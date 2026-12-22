@@ -24,6 +24,10 @@ fn tag_char(c: char) -> bool {
 }
 
 fn has_tag(text: &str, tag: &str) -> bool {
+    // Markdown entities can decode to '#', and YAML tags need no hash.
+    if !text.contains('#') && !text.contains('&') && !text.contains("---") {
+        return false;
+    }
     let mut code = false;
     let mut metadata = None;
     for event in parser(text) {
@@ -113,6 +117,9 @@ pub(super) struct Links<'a> {
 
 impl Links<'_> {
     pub fn rewrite(&self, source: &str, text: &str, destination: &str) -> Option<String> {
+        if !text.contains('[') {
+            return None;
+        }
         let mut out = String::new();
         let mut cursor = 0;
         for (event, range) in parser(text).into_offset_iter() {
