@@ -1,4 +1,4 @@
-# Obsidian MCP
+# <img src="web/public/favicon.svg" width="30" alt=""> Obsidian MCP
 
 A single-container MCP server for one Obsidian Sync vault. Rust serves the dashboard and MCP endpoint. Obsidian Headless maintains a local Markdown copy. SQLite FTS5 indexes changes so ordinary tool calls work against local storage.
 

@@ -4,6 +4,7 @@
   import CopyButton from './CopyButton.svelte';
   import GrantCreate from './GrantCreate.svelte';
   import Icon from './Icon.svelte';
+  import Logo from './Logo.svelte';
 
   interface Props {
     status: Status;
@@ -67,7 +68,7 @@
 <div class="dashboard">
   <header>
     <div class="bar">
-      <h1>Obsidian MCP</h1>
+      <h1><Logo size={27} /></h1>
       <button class="quiet" onclick={onLock}>Sign out</button>
     </div>
   </header>
@@ -146,7 +147,7 @@
   header .bar, main { width: min(840px, 100% - 40px); margin: auto; }
   header .bar { min-height: 62px; }
   h1, h2 { font-size: 17px; font-weight: 600; letter-spacing: -.025em; }
-  h1 { font-size: 18px; }
+  h1 { display: flex; }
   main { padding: 12px 0 60px; }
   section { margin-top: 36px; }
   .bar, dd, button { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
