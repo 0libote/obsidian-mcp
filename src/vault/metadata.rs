@@ -1,0 +1,266 @@
+use super::*;
+use percent_encoding::{CONTROLS, percent_decode_str, utf8_percent_encode};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+
+const LINK_CHARS: &percent_encoding::AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'%')
+    .add(b'#')
+    .add(b'?')
+    .add(b'(')
+    .add(b')')
+    .add(b'<')
+    .add(b'>');
+
+fn parser(text: &str) -> Parser<'_> {
+    Parser::new_ext(
+        text,
+        Options::ENABLE_WIKILINKS | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
+    )
+}
+
+fn tag_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
+}
+
+fn has_tag(text: &str, tag: &str) -> bool {
+    let mut code = false;
+    let mut metadata = false;
+    for event in parser(text) {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => code = true,
+            Event::End(TagEnd::CodeBlock) => code = false,
+            Event::Start(Tag::MetadataBlock(_)) => metadata = true,
+            Event::End(TagEnd::MetadataBlock(_)) => metadata = false,
+            Event::Text(t) if metadata => {
+                if let Ok(yaml) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&t) {
+                    let tags = &yaml["tags"];
+                    if tags
+                        .as_sequence()
+                        .map(Vec::as_slice)
+                        .unwrap_or(std::slice::from_ref(tags))
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .any(|s| s.trim_start_matches('#').to_lowercase() == tag)
+                    {
+                        return true;
+                    }
+                }
+            }
+            Event::Text(t) if !code => {
+                for (i, _) in t.match_indices('#') {
+                    if !t[..i].ends_with(tag_char)
+                        && t[i + 1..]
+                            .split(|c| !tag_char(c))
+                            .next()
+                            .unwrap_or("")
+                            .to_lowercase()
+                            == tag
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn relative(source: &str, target: &str) -> Option<String> {
+    let mut parts: Vec<_> = source.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn from_new_parent(destination: &str, target: &str) -> String {
+    let mut dirs = destination.split('/').collect::<Vec<_>>();
+    dirs.pop();
+    let parts = target.split('/').collect::<Vec<_>>();
+    let common = dirs.iter().zip(&parts).take_while(|(a, b)| a == b).count();
+    format!(
+        "{}{}",
+        "../".repeat(dirs.len() - common),
+        parts[common..].join("/")
+    )
+}
+
+pub(super) struct Links<'a> {
+    pub path: &'a str,
+    pub unique: bool,
+}
+
+impl Links<'_> {
+    pub fn rewrite(&self, source: &str, text: &str, destination: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut cursor = 0;
+        for (event, range) in parser(text).into_offset_iter() {
+            let (kind, url) = match event {
+                Event::Start(
+                    Tag::Link {
+                        link_type,
+                        dest_url,
+                        ..
+                    }
+                    | Tag::Image {
+                        link_type,
+                        dest_url,
+                        ..
+                    },
+                ) => (link_type, dest_url),
+                _ => continue,
+            };
+            let wiki = matches!(kind, LinkType::WikiLink { .. });
+            if !wiki && kind != LinkType::Inline {
+                continue;
+            }
+            let raw = url.split('#').next()?.trim();
+            if raw.is_empty() || raw.contains(':') || raw.starts_with("//") {
+                continue;
+            }
+            let decoded = percent_decode_str(raw).decode_utf8_lossy();
+            let name = decoded.trim_start_matches('/');
+            let absolute = decoded.starts_with('/') || (wiki && !name.starts_with('.'));
+            let resolved = if absolute {
+                name.to_owned()
+            } else if let Some(p) = relative(source, name) {
+                p
+            } else {
+                continue;
+            };
+            let stem = &self.path[..self.path.len() - 3];
+            let short = wiki && !decoded.contains('/');
+            let matches = if short {
+                self.unique
+                    && (self.path.rsplit('/').next() == Some(name)
+                        || stem.rsplit('/').next() == Some(name))
+            } else {
+                resolved == self.path || resolved == stem
+            };
+            let target = if matches {
+                destination
+            } else if source == self.path && !absolute {
+                &resolved
+            } else {
+                continue;
+            };
+            let mut next = if absolute {
+                format!(
+                    "{}{}",
+                    if decoded.starts_with('/') { "/" } else { "" },
+                    target
+                )
+            } else {
+                from_new_parent(
+                    if source == self.path {
+                        destination
+                    } else {
+                        source
+                    },
+                    target,
+                )
+            };
+            if wiki && !absolute && !next.starts_with('.') {
+                next.insert_str(0, "./");
+            }
+            let replacement = if wiki {
+                if matches && !path_is_markdown(Path::new(name)) {
+                    next[..next.len() - 3].to_owned()
+                } else {
+                    next
+                }
+            } else {
+                utf8_percent_encode(&next, LINK_CHARS).to_string()
+            };
+            let span = &text[range.clone()];
+            let Some(start) = (if wiki {
+                span.find("[[").map(|i| i + 2)
+            } else {
+                span.rfind("](").map(|i| i + 2)
+            }) else {
+                continue;
+            };
+            let Some(offset) = span[start..].find(raw) else {
+                continue;
+            };
+            let at = range.start + start + offset;
+            if at < cursor {
+                continue;
+            }
+            out.push_str(&text[cursor..at]);
+            out.push_str(&replacement);
+            cursor = at + raw.len();
+        }
+        if cursor == 0 {
+            return None;
+        }
+        out.push_str(&text[cursor..]);
+        Some(out)
+    }
+}
+
+pub(super) fn search(
+    db: &Connection,
+    folder: &str,
+    name: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let prefix = if folder.is_empty() {
+        String::new()
+    } else {
+        format!("{folder}/")
+    };
+    let mut tag = String::new();
+    let mut links = None;
+    if name == "get_backlinks" {
+        let path = arg_str(args, "path")?;
+        validate_note_path(path, folder)?;
+        let basename = path.rsplit('/').next().unwrap();
+        let unique: bool = db
+            .query_row(
+                "SELECT count(*)=1 AND max(path)=?3 FROM notes
+             WHERE instr(path,?1)=1 AND (path=?2 OR substr(path,-length(?2)-1)='/'||?2)",
+                params![prefix, basename, path],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        links = Some(Links { path, unique });
+    } else {
+        tag = arg_str(args, "tag")?.trim_start_matches('#').to_lowercase();
+        if tag.is_empty() || !tag.chars().all(tag_char) {
+            return Err("invalid tag".into());
+        }
+    }
+    let after = args.get("after").and_then(Value::as_str).unwrap_or("");
+    let limit = optional_limit(args, 50, 200);
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT path,content FROM notes WHERE instr(path,?1)=1 AND path>?2 ORDER BY path",
+        )
+        .map_err(db_err)?;
+    let mut rows = stmt.query(params![prefix, after]).map_err(db_err)?;
+    let mut notes = Vec::new();
+    while let Some(row) = rows.next().map_err(db_err)? {
+        let path: String = row.get(0).map_err(db_err)?;
+        let content: String = row.get(1).map_err(db_err)?;
+        if match &links {
+            Some(l) => path != l.path && l.rewrite(&path, &content, l.path).is_some(),
+            None => has_tag(&content, &tag),
+        } {
+            notes.push(path);
+            if notes.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(json!({"notes":notes,"count":notes.len()}))
+}
