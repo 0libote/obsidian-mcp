@@ -146,13 +146,13 @@
         <span class="session-icon"><Icon name="shield-check" size={17} /></span>
         <div class="session-text">
           <strong>Owner session</strong>
-          <span>Secret kept in this tab</span>
+          <span>Signed in</span>
         </div>
         <span class="session-dot" aria-hidden="true"></span>
       </div>
       <button type="button" class="btn btn-ghost btn-block side-lock" onclick={onLock}>
         <Icon name="log-out" size={16} />
-        <span>Lock dashboard</span>
+        <span>Sign out</span>
       </button>
     </div>
   </aside>
@@ -200,10 +200,10 @@
           type="button"
           class="btn btn-secondary btn-sm mobile-lock"
           onclick={onLock}
-          aria-label="Lock dashboard"
+          aria-label="Sign out"
         >
           <Icon name="log-out" size={15} />
-          <span>Lock</span>
+          <span>Sign out</span>
         </button>
       </div>
     </header>
@@ -311,7 +311,7 @@
       <footer class="dash-footer">
         <span>Obsidian MCP</span>
         <span class="footer-dot" aria-hidden="true"></span>
-        <span>Session ends when this tab closes</span>
+        <span>Sessions expire after 12 hours</span>
       </footer>
     </main>
   </div>

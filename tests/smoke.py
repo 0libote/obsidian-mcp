@@ -1,6 +1,7 @@
 """Exercise a disposable local server after cargo build."""
 import base64
 import hashlib
+from http.cookiejar import CookieJar
 import json
 import os
 from pathlib import Path
@@ -11,12 +12,16 @@ import time
 from urllib import request, parse, error
 
 origin = "http://localhost:8731"
+jar = CookieJar()
+web = request.build_opener(request.HTTPCookieProcessor(jar))
 
 
-def call(path, data=None, key=None, status=200, form=False):
+def call(path, data=None, key=None, status=200, form=False, opener=None, cookie=None):
     headers = {"Accept": "application/json, text/event-stream"}
     if key:
         headers["Authorization"] = "Bearer " + key
+    if cookie:
+        headers["Cookie"] = cookie
     if data is not None:
         if form:
             data = parse.urlencode(data).encode()
@@ -24,7 +29,8 @@ def call(path, data=None, key=None, status=200, form=False):
             headers["Content-Type"] = "application/json"
             data = json.dumps(data).encode()
     try:
-        response = request.urlopen(request.Request(origin + path, data, headers), timeout=5)
+        req = request.Request(origin + path, data, headers)
+        response = opener.open(req, timeout=5) if opener else request.urlopen(req, timeout=5)
     except error.HTTPError as exc:
         response = exc
     body = response.read()
@@ -39,10 +45,31 @@ def rpc(key, method, params, status=200):
 
 def exercise(root):
     owner = (root / "owner").read_text().strip()
+    assert call("/api/setup") == {"configured": False, "claimed": False}
+    call("/api/status", key=owner, status=401)
+    username, password = "owner", "test-password-123"
+    claim = {"key": owner, "username": username, "password": password}
+    call("/api/claim", dict(claim, key="wrong"), status=401)
+    call("/api/claim", claim, opener=web)
+    assert not (root / "owner").exists()
+    cookie = "; ".join(f"{c.name}={c.value}" for c in jar)
+    assert cookie, "claim did not set a session cookie"
+    assert call("/api/setup") == {"configured": False, "claimed": True}
+    call("/api/claim", claim, status=409)
+    call("/api/status", key=owner, status=401)
+    call("/api/status", opener=web)
+    call("/api/logout", {}, opener=web)
+    assert not list(jar), "logout did not clear the session cookie"
+    call("/api/status", opener=web, status=401)
+    call("/api/status", cookie=cookie, status=401)
+    call("/api/status", key=owner, status=401)
+    call("/api/sign-in", {"username": username, "password": "wrong-password"}, status=401)
+    call("/api/sign-in", {"username": username, "password": password}, opener=web)
+    assert list(jar), "sign-in did not set a session cookie"
     call("/api/status", status=401)
     call("/mcp", {}, status=401)
     grants = {"name": "test", "folder": "Work", "permissions": ["read", "search"]}
-    key = call("/api/grants", grants, owner)["key"]
+    key = call("/api/grants", grants, opener=web)["key"]
     result = rpc(key, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                      "clientInfo": {"name": "test", "version": "1"}})
     assert "result" in result, result
@@ -63,8 +90,8 @@ def exercise(root):
     assert "Work/New.md" in str(hits), hits
     hits = rpc(key, "tools/call", {"name": "search_notes", "arguments": {"query": "classified"}})
     assert "Private.md" not in str(hits), hits
-    grant = call("/api/status", key=owner)["grants"][0]
-    call("/api/revoke", {"id": grant["id"]}, owner)
+    grant = call("/api/status", opener=web)["grants"][0]
+    call("/api/revoke", {"id": grant["id"]}, opener=web)
     rpc(key, "tools/list", {}, 401)
     redirect = "http://127.0.0.1:9090/callback"
     client = call("/register", {"redirect_uris": [redirect]}, status=201)["client_id"]
@@ -73,7 +100,7 @@ def exercise(root):
     common = {"client_id": client, "redirect_uri": redirect, "resource": origin + "/mcp"}
     query = parse.urlencode(dict(common, response_type="code", state="state",
                                  code_challenge=challenge, code_challenge_method="S256"))
-    callback = call("/api/approve", dict(grants, query=query), owner)["redirect"]
+    callback = call("/api/approve", dict(grants, query=query), opener=web)["redirect"]
     code = parse.parse_qs(parse.urlsplit(callback).query)["code"][0]
     auth = dict(common, code=code, grant_type="authorization_code", code_verifier=verifier)
     call("/token", dict(auth, code_verifier="y"*64), status=400, form=True)
@@ -87,21 +114,20 @@ def exercise(root):
 
 
 def simulate_sync(root):
-    owner = (root / "owner").read_text().strip()
-    assert call("/api/setup", key=owner) == {"configured": False}
+    assert call("/api/setup") == {"configured": False, "claimed": True}
     credentials = {"email": "test@example.org", "password": "dummy-pass", "mfa": "123456"}
-    assert call("/api/login", credentials, owner)["vaults"] == ["Notes", "Team"]
+    assert call("/api/login", credentials, opener=web)["vaults"] == ["Notes", "Team"]
     setup = {"vault": "Notes", "password": "vault-secret", "write": True}
-    call("/api/connect", setup, owner)
-    assert call("/api/setup", key=owner) == {"configured": True}
-    call("/api/connect", setup, owner, 400)
+    call("/api/connect", setup, opener=web)
+    assert call("/api/setup") == {"configured": True, "claimed": True}
+    call("/api/connect", setup, opener=web, status=400)
     assert (root / "sync-mode").read_text() == "bidirectional"
     for _ in range(50):
-        if "Running" in call("/api/status", key=owner)["sync"]:
+        if "Running" in call("/api/status", opener=web)["sync"]:
             break
         time.sleep(.1)
     grant = {"name": "writer", "folder": "Work", "permissions": ["create"]}
-    key = call("/api/grants", grant, owner)["key"]
+    key = call("/api/grants", grant, opener=web)["key"]
     params = {"name": "create_note", "arguments": {"path": "Work/Draft.md", "content": "new"}}
     result = rpc(key, "tools/call", params)
     assert (root / "vault/Work/Draft.md").read_text() == "new", result

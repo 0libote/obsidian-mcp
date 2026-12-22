@@ -22,7 +22,8 @@ const MODE: &str = "sync-mode";
 const BOOT: &str = r#"
 const cli = require('node:fs').realpathSync('/usr/local/bin/ob');
 const args = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-process.argv = [process.execPath, cli, ...args];
+// Commander skips only the executable under node -e.
+process.argv = [process.execPath, ...args];
 require(cli);
 "#;
 
@@ -31,7 +32,7 @@ async fn run(args: &[&str], message: &str) -> Result<Vec<u8>, String> {
         .args(["-e", BOOT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "Headless client unavailable")?;
@@ -47,8 +48,23 @@ async fn run(args: &[&str], message: &str) -> Result<Vec<u8>, String> {
         .await
         .map_err(|_| "Obsidian request timed out")?
         .map_err(|_| "Headless failed")?;
-    if !output.status.success() || output.stdout.ends_with(b"2FA code: ") {
-        return Err(message.to_owned());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    if output.stdout.ends_with(b"2FA code: ") || diagnostic.contains("2FA code") {
+        return Err("Obsidian requested a valid two-factor code.".into());
+    }
+    if !output.status.success() {
+        let reason = if diagnostic.contains("unknown command") {
+            "Headless command could not start."
+        } else if diagnostic.contains("fetch failed") {
+            "Could not reach Obsidian. Check server connectivity."
+        } else if diagnostic.contains("HTTP Error 429") {
+            "Obsidian rate limited this request. Try later."
+        } else if diagnostic.contains("EACCES") || diagnostic.contains("EROFS") {
+            "Headless cannot write to its data directory."
+        } else {
+            message
+        };
+        return Err(reason.to_owned());
     }
     Ok(output.stdout)
 }
@@ -77,11 +93,7 @@ pub async fn login(input: V) -> Result<V, String> {
     if !mfa.is_empty() {
         args.extend(["--mfa", mfa])
     }
-    run(
-        &args,
-        "Sign-in failed. Check credentials and include a current 2FA code if enabled.",
-    )
-    .await?;
+    run(&args, "Obsidian Headless could not complete sign-in.").await?;
     let bytes = run(
         &["sync-list-remote", "--json"],
         "Could not list remote vaults. Check your Sync subscription.",

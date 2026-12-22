@@ -1,13 +1,6 @@
 <script lang="ts">
-  import { tick } from 'svelte';
-  import {
-    approveOAuth,
-    clearStoredSecret,
-    errorMessage,
-    getStoredSecret,
-    isAuthError,
-    storeSecret,
-  } from '../api';
+  import { approveOAuth, errorMessage, isAuthError } from '../api';
+  let { onExpired }: { onExpired: () => void } = $props();
   import { DEFAULT_PERMISSIONS, PERMISSIONS, type Permission } from '../permissions';
   import CopyButton from './CopyButton.svelte';
   import Icon from './Icon.svelte';
@@ -19,27 +12,12 @@
   const clientId = params.get('client_id') ?? '';
   const redirectUri = params.get('redirect_uri') ?? '';
   const missingRequest = !clientId || !redirectUri;
-  const storedSecret = getStoredSecret();
 
   let folder = $state('/');
   let permissions = $state<Permission[]>([...DEFAULT_PERMISSIONS]);
-  let usingStoredSecret = $state(Boolean(storedSecret));
-  let secret = $state(storedSecret);
-  let showSecret = $state(false);
   let busy = $state(false);
   let redirecting = $state(false);
   let error = $state('');
-  let secretInput: HTMLInputElement | undefined = $state();
-
-  async function handleUseDifferentSecret() {
-    usingStoredSecret = false;
-    secret = '';
-    showSecret = false;
-    error = '';
-    await tick();
-    secretInput?.focus();
-  }
-
   async function handleApprove(event: SubmitEvent) {
     event.preventDefault();
     if (busy) return;
@@ -61,13 +39,6 @@
       return;
     }
 
-    const token = secret.trim();
-    if (!token) {
-      error = 'Enter the owner secret to approve this request.';
-      secretInput?.focus();
-      return;
-    }
-
     busy = true;
     try {
       const result = await approveOAuth(
@@ -76,21 +47,14 @@
           folder: trimmedFolder,
           permissions: [...permissions],
         },
-        token,
       );
 
-      storeSecret(token);
+
       redirecting = true;
       window.location.assign(result.redirect);
     } catch (err) {
       if (isAuthError(err)) {
-        if (usingStoredSecret) clearStoredSecret();
-        usingStoredSecret = false;
-        secret = '';
-        showSecret = false;
-        error = 'That owner secret was not accepted. Read it again from /data/owner and retry.';
-        await tick();
-        secretInput?.focus();
+        onExpired();
       } else {
         error = errorMessage(err);
       }
@@ -183,53 +147,6 @@
           showDescriptions
           disabled={busy}
         />
-      </div>
-
-      <div class="owner-panel">
-        {#if usingStoredSecret}
-          <div class="owner-session">
-            <span class="owner-session-icon"><Icon name="shield-check" size={17} /></span>
-            <div class="owner-session-copy">
-              <strong>Owner secret loaded</strong>
-              <span>Using the owner session from this tab.</span>
-            </div>
-            <button type="button" class="text-link owner-change" onclick={handleUseDifferentSecret} disabled={busy}>
-              Change
-            </button>
-          </div>
-        {:else}
-          <div class="field">
-            <label class="field-label" for="consent-owner-secret">Owner secret</label>
-            <div class="secret-input compact">
-              <span class="leading-icon"><Icon name="key" size={16} /></span>
-              <input
-                id="consent-owner-secret"
-                type={showSecret ? 'text' : 'password'}
-                bind:value={secret}
-                bind:this={secretInput}
-                placeholder="Enter the owner secret to approve"
-                autocomplete="current-password"
-                autocapitalize="off"
-                spellcheck="false"
-                disabled={busy}
-              />
-              <button
-                type="button"
-                class="reveal-btn"
-                onclick={() => (showSecret = !showSecret)}
-                aria-label={showSecret ? 'Hide owner secret' : 'Show owner secret'}
-                aria-pressed={showSecret}
-                disabled={busy}
-              >
-                <Icon name={showSecret ? 'eye-off' : 'eye'} size={17} />
-              </button>
-            </div>
-            <p class="field-hint">
-              Only the owner can approve access. Read it on your server with
-              <code>docker compose exec obsidian-mcp cat /data/owner</code>.
-            </p>
-          </div>
-        {/if}
       </div>
 
       {#if error}
@@ -474,56 +391,12 @@
     font-weight: 550;
   }
 
-  .owner-panel {
-    padding-top: 2px;
-  }
 
-  .owner-session {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 11px 12px;
-    background: rgba(52, 211, 153, 0.055);
-    border: 1px solid rgba(52, 211, 153, 0.19);
-    border-radius: 12px;
-  }
 
-  .owner-session-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex: 0 0 auto;
-    width: 30px;
-    height: 30px;
-    color: var(--emerald-bright);
-    background: rgba(52, 211, 153, 0.11);
-    border-radius: 9px;
-  }
 
-  .owner-session-copy {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    min-width: 0;
-  }
 
-  .owner-session-copy strong {
-    color: #b6f5db;
-    font-size: 12.25px;
-    font-weight: 630;
-    line-height: 1.35;
-  }
 
-  .owner-session-copy span {
-    color: #78b9a3;
-    font-size: 11px;
-    line-height: 1.4;
-  }
 
-  .owner-change {
-    flex: 0 0 auto;
-    font-size: 11.5px;
-  }
 
   .consent-actions {
     display: flex;
@@ -619,13 +492,7 @@
       margin-top: 18px;
     }
 
-    .owner-session {
-      flex-wrap: wrap;
-    }
 
-    .owner-change {
-      margin-left: 40px;
-    }
 
     .consent-actions {
       gap: 8px;

@@ -42,10 +42,6 @@ export interface ApproveInput {
   permissions: string[];
 }
 
-export const OWNER_SECRET_KEY = 'obsidian-mcp:owner-secret';
-
-let memorySecret = '';
-
 export class ApiError extends Error {
   status: number;
 
@@ -66,47 +62,14 @@ export function errorMessage(error: unknown): string {
   return 'Something went wrong. Please try again.';
 }
 
-export function getStoredSecret(): string {
-  try {
-    const stored = sessionStorage.getItem(OWNER_SECRET_KEY);
-    if (stored) return stored;
-  } catch {
-    // Fall back to the in-memory session secret.
-  }
-  return memorySecret;
-}
-
-export function storeSecret(secret: string): void {
-  memorySecret = secret;
-  try {
-    sessionStorage.setItem(OWNER_SECRET_KEY, secret);
-  } catch {
-    // Storage can be unavailable in hardened browser contexts; the session still works in memory.
-  }
-}
-
-export function clearStoredSecret(): void {
-  memorySecret = '';
-  try {
-    sessionStorage.removeItem(OWNER_SECRET_KEY);
-  } catch {
-    // Nothing to clear.
-  }
-}
-
 interface RequestOptions {
   method?: 'GET' | 'POST';
   body?: unknown;
-  secret?: string;
 }
 
 async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, secret = getStoredSecret() } = options;
+  const { method = 'GET', body } = options;
   const headers: Record<string, string> = { Accept: 'application/json' };
-  const token = secret.trim();
-
-  if (token) headers.Authorization = `Bearer ${token}`;
-
   let payload: string | undefined;
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -138,7 +101,7 @@ async function apiRequest<T>(path: string, options: RequestOptions = {}): Promis
     }
 
     let fallback = `Request failed with status ${response.status}.`;
-    if (response.status === 401) fallback = 'The owner secret is missing or was not accepted.';
+    if (response.status === 401) fallback = 'Sign in required.';
     else if (response.status === 403) fallback = 'This action is not allowed.';
     else if (response.status === 404) fallback = 'The requested endpoint was not found.';
     else if (response.status >= 500) fallback = 'The server ran into a problem. Please try again.';
@@ -153,8 +116,8 @@ async function apiRequest<T>(path: string, options: RequestOptions = {}): Promis
   return (parsed ?? {}) as T;
 }
 
-export async function fetchStatus(secret?: string): Promise<Status> {
-  const raw = await apiRequest<Partial<Status>>('/api/status', { secret });
+export async function fetchStatus(): Promise<Status> {
+  const raw = await apiRequest<Partial<Status>>('/api/status');
   return {
     configured: raw.configured === true,
     origin: typeof raw.origin === 'string' ? raw.origin : '',
@@ -197,8 +160,8 @@ export function reindexVault(): Promise<Record<string, unknown>> {
   return apiRequest<Record<string, unknown>>('/api/reindex', { method: 'POST', body: {} });
 }
 
-export function approveOAuth(input: ApproveInput, secret?: string): Promise<{ redirect: string }> {
-  return apiRequest<{ redirect: string }>('/api/approve', { method: 'POST', body: input, secret }).then((result) => {
+export function approveOAuth(input: ApproveInput): Promise<{ redirect: string }> {
+  return apiRequest<{ redirect: string }>('/api/approve', { method: 'POST', body: input }).then((result) => {
     if (!result || typeof result.redirect !== 'string' || !result.redirect) {
       throw new ApiError('The server did not return a redirect URL.', 0);
     }
@@ -206,7 +169,16 @@ export function approveOAuth(input: ApproveInput, secret?: string): Promise<{ re
   });
 }
 
-export async function configured(): Promise<boolean> {
-  const result = await apiRequest<{ configured: boolean }>('/api/setup', {secret: ''});
-  return result.configured;
+export function setupState() {
+  return apiRequest<{ configured: boolean; claimed: boolean }>('/api/setup');
+}
+
+export function authenticate(username: string, password: string, key?: string) {
+  return apiRequest(key === undefined ? '/api/sign-in' : '/api/claim', {
+    method: 'POST', body: { username, password, key }
+  });
+}
+
+export function logout() {
+  return apiRequest('/api/logout', {method:'POST', body:{}});
 }

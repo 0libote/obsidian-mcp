@@ -4,17 +4,20 @@
   import Logo from './Logo.svelte';
 
   interface Props {
-    linked: boolean;
+    claimed: boolean;
     verified: boolean;
-    busy: boolean;
+
     error: string;
-    onUnlock: (key: string) => Promise<void>;
+    onUnlock: (username: string, password: string, key?: string) => Promise<void>;
     onRefresh: () => Promise<void>;
     onExpired: () => void;
     onLock: () => void;
   }
 
-  let { linked, verified, busy, error, onUnlock, onRefresh, onExpired, onLock }: Props = $props();
+  let { claimed, verified, error, onUnlock, onRefresh, onExpired, onLock }: Props = $props();
+  let username = $state('');
+  let localPassword = $state('');
+  let confirm = $state('');
   let key = $state('');
   let email = $state('');
   let password = $state('');
@@ -31,12 +34,17 @@
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
-    if (pending || busy) return;
+    if (pending) return;
     pending = true;
     issue = '';
     try {
       if (!verified) {
-        await onUnlock(key.trim());
+        if (!claimed && localPassword !== confirm) {
+          issue = 'The passwords do not match.';
+          return;
+        }
+        await onUnlock(username, localPassword, claimed ? undefined : key.trim());
+        localPassword = confirm = '';
         key = '';
       } else if (!vaults.length) {
         const result = await loginObsidian({email: email.trim(), password, mfa: mfa.trim()});
@@ -53,7 +61,7 @@
         await onRefresh();
       }
     } catch (err) {
-      if (isAuthError(err)) {
+      if (verified && isAuthError(err)) {
         onExpired();
         vaults = [];
         encryption = password = mfa = '';
@@ -75,8 +83,8 @@
 <main>
   <section>
     <Logo size={30} />
-    <h1>{linked ? 'Sign in' : 'Set up Obsidian MCP'}</h1>
-    {#if !linked}
+    <h1>{verified ? 'Connect Obsidian Sync' : claimed ? 'Sign in' : 'Create your WebUI account'}</h1>
+    {#if !claimed || verified}
       <ol aria-label="Setup progress">
         {#each ['Owner', 'Obsidian Sync', 'Vault'] as label, i}
           <li aria-current={step === i+1 ? 'step' : undefined} class={step >= i+1 ? 'active' : ''}>
@@ -87,16 +95,18 @@
     {/if}
     <form onsubmit={submit}>
       {#if !verified}
-        {#if !linked}
-          <p>Verify you own this server. Run this command in the Docker Compose directory and paste the result below.</p>
-          <div class="command"><code>{command}</code><CopyButton value={command} ariaLabel="Copy command" /></div>
-        {/if}
-        <label>Owner secret<input required type="password" name="owner-secret" autocomplete="current-password" bind:value={key} /></label>
-        {#if linked}
+        {#if !claimed}
+          <p>Use your setup key once. Choose a separate password for this dashboard.</p>
+          <label>Setup key<input required type="password" autocomplete="off" bind:value={key} /></label>
           <details>
-            <summary>Where do I find my owner secret?</summary>
+            <summary>Where do I find the setup key?</summary>
             <div class="command"><code>{command}</code><CopyButton value={command} ariaLabel="Copy command" /></div>
           </details>
+        {/if}
+        <label>Username<input required name="username" autocomplete="username" bind:value={username} /></label>
+        <label>{claimed ? 'Password' : 'Password (at least 12 characters)'}<input required type="password" name="password" minlength={claimed ? 1 : 12} autocomplete={claimed ? 'current-password' : 'new-password'} bind:value={localPassword} /></label>
+        {#if !claimed}
+          <label>Confirm password<input required type="password" autocomplete="new-password" bind:value={confirm} /></label>
         {/if}
       {:else if !vaults.length}
         <p>Sign in to Obsidian to list your synced vaults.</p>
@@ -113,9 +123,9 @@
       {/if}
       {#if issue || error}<p role="alert">{issue || error}</p>{/if}
       <div class="actions">
-        {#if verified && !connected}<button type="button" disabled={pending} onclick={back}>Back</button>{/if}
-        <button type="submit" disabled={pending || busy}>
-          {pending || busy ? 'Please wait…' : linked ? 'Sign in' : step === 1 ? 'Continue' : step === 2 ? 'Sign in to Obsidian' : connected ? 'Open dashboard' : 'Connect vault'}
+        {#if verified && !connected}<button type="button" disabled={pending} onclick={back}>{vaults.length ? 'Back' : 'Sign out'}</button>{/if}
+        <button type="submit" disabled={pending}>
+          {pending ? 'Please wait…' : step === 1 ? (claimed ? 'Sign in' : 'Create account') : step === 2 ? 'Sign in to Obsidian' : connected ? 'Open dashboard' : 'Connect vault'}
         </button>
       </div>
     </form>

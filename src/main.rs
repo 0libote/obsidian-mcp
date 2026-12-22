@@ -1,6 +1,7 @@
 mod auth;
 mod headless;
 mod mcp;
+mod owner;
 use headless as sync;
 mod vault;
 
@@ -25,7 +26,6 @@ use tower_http::services::{ServeDir, ServeFile};
 #[derive(Clone)]
 struct App {
     origin: String,
-    owner: String,
     db: Arc<Mutex<Connection>>,
     setup: Arc<tokio::sync::Mutex<()>>,
 }
@@ -68,10 +68,16 @@ async fn admin(
     headers: HeaderMap,
     body: Option<Json<V>>,
 ) -> Response {
-    if !bool::from(bearer(&headers).as_bytes().ct_eq(app.owner.as_bytes())) {
-        return error(StatusCode::UNAUTHORIZED, "Owner key required");
-    }
     let input = body.map(|j| j.0).unwrap_or_default();
+    if matches!(op.as_str(), "claim" | "sign-in") {
+        return owner::login(app, op == "claim", input).await;
+    }
+    if op == "logout" {
+        return owner::logout(&app, &headers);
+    }
+    if !owner::authenticated(&app, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "Sign in required.");
+    }
     if matches!(op.as_str(), "login" | "connect") {
         let Ok(_guard) = app.setup.try_lock() else {
             return error(StatusCode::CONFLICT, "Setup already in progress");
@@ -179,34 +185,18 @@ async fn main() {
                 || matches!(url.host_str(), Some("localhost" | "127.0.0.1")))
     );
     fs::create_dir_all("vault").unwrap();
-    if !std::path::Path::new("owner").exists() {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        writeln!(
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open("owner")
-                .unwrap(),
-            "{}",
-            secret()
-        )
-        .unwrap();
-    }
-    let owner = fs::read_to_string("owner").unwrap().trim().to_owned();
-    assert!(owner.len() >= 32);
     let db = Connection::open("state.sqlite").unwrap();
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
  CREATE TABLE IF NOT EXISTS events(time TEXT,event TEXT);
  CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, redirects TEXT, created INTEGER DEFAULT(unixepoch()));
  CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY,name TEXT,folder TEXT,permissions TEXT,kind TEXT,token TEXT UNIQUE,expires INTEGER,client TEXT,redirect TEXT,challenge TEXT,code TEXT UNIQUE,refresh TEXT UNIQUE,refresh_until INTEGER);").unwrap();
+    owner::init(&db);
     vault::init(&db).unwrap();
     let db = Arc::new(Mutex::new(db));
     vault::watch(db.clone());
     sync::start();
     let app = App {
         origin: origin.clone(),
-        owner,
         db,
         setup: Default::default(),
     };
@@ -214,7 +204,7 @@ async fn main() {
     let router = Router::new()
         .route(
             "/api/setup",
-            get(|| async { Json(json!({"configured":sync::configured()})) }),
+            get(|State(app):State<App>| async move { Json(json!({"configured":sync::configured(),"claimed":owner::claimed(&app.db.lock().unwrap())})) }),
         )
         .route("/health", get(|| async { "ok" }))
         .route(

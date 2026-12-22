@@ -11,7 +11,7 @@ docker compose up -d --build
 docker compose exec obsidian-mcp cat /data/owner
 ```
 
-Open [localhost:8731](http://localhost:8731) and enter the owner secret. Anyone with this secret can administer the instance. The browser keeps it in session storage until you lock the dashboard or close the tab. Keep it out of AI clients.
+Open [localhost:8731](http://localhost:8731). Enter the one-time setup key printed above and choose a WebUI username and password of at least 12 characters. The first successful claim disables the key and deletes its file. The password is stored as an Argon2id hash. Sign in with the local account for management and OAuth approval, including before you connect Obsidian. Sessions last 12 hours and sign-out revokes the current session. Keep the setup key and dashboard password out of MCP clients.
 
 The service binds to loopback by default. For remote use, put a trusted HTTPS reverse proxy or tunnel in front of it, preserve the public Host header and set `PUBLIC_URL=https://notes.example.org` in a local `.env` before starting. Never send owner or Sync credentials over unencrypted networks.
 
@@ -50,10 +50,10 @@ Edit, append and delete require a current revision from read or list. Edits repl
 ## Operations
 
 - Check `/health` for HTTP availability. Inspect the owner dashboard for sync process status and the most recent tool activity. Use reindex to rebuild the local search index.
-- The Docker volume at `/data` holds decrypted notes, the index, grants, owner key, trash and Headless session state. Use encrypted host storage and restrict access to Docker. Sync is not a backup.
+- The Docker volume at `/data` holds decrypted notes, the index, grants, WebUI account, trash and Headless session state. Use encrypted host storage and restrict access to Docker. Sync is not a backup.
 - Stop the service with `docker compose stop` before taking a consistent volume snapshot. Restore the complete volume with the same image and owner UID 1000. Preserve a separate copy of newer notes before restoring.
 - Update with `git pull --ff-only` followed by `docker compose up -d --build`. Keep the volume. Removing it loses local state.
-- Rotate the owner secret by replacing `/data/owner` with a fresh random 32-byte hex string, mode 0600, owned by UID 1000, then restart. Revoke client grants separately.
+- Save your WebUI credentials in a password manager. Replacing the setup key file cannot reset an existing account.
 
 ## Development
 
@@ -68,3 +68,5 @@ python3 tests/smoke.py
 ```
 
 Independent project. Obsidian and Obsidian Sync are products of their respective owner.
+
+After building the Docker image, run `python3 tests/headless.py` to test the installed CLI against simulated sign-in and vault-list responses with networking disabled.
