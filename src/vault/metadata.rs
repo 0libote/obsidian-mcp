@@ -25,15 +25,16 @@ fn tag_char(c: char) -> bool {
 
 fn has_tag(text: &str, tag: &str) -> bool {
     let mut code = false;
-    let mut metadata = false;
+    let mut metadata = None;
     for event in parser(text) {
         match event {
             Event::Start(Tag::CodeBlock(_)) => code = true,
             Event::End(TagEnd::CodeBlock) => code = false,
-            Event::Start(Tag::MetadataBlock(_)) => metadata = true,
-            Event::End(TagEnd::MetadataBlock(_)) => metadata = false,
-            Event::Text(t) if metadata => {
-                if let Ok(yaml) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&t) {
+            Event::Start(Tag::MetadataBlock(_)) => metadata = Some(String::new()),
+            Event::End(TagEnd::MetadataBlock(_)) => {
+                if let Some(block) = metadata.take()
+                    && let Ok(yaml) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&block)
+                {
                     let tags = &yaml["tags"];
                     if tags
                         .as_sequence()
@@ -48,6 +49,10 @@ fn has_tag(text: &str, tag: &str) -> bool {
                 }
             }
             Event::Text(t) if !code => {
+                if let Some(block) = &mut metadata {
+                    block.push_str(&t);
+                    continue;
+                }
                 for (i, _) in t.match_indices('#') {
                     if !t[..i].ends_with(tag_char)
                         && t[i + 1..]
@@ -83,6 +88,13 @@ fn relative(source: &str, target: &str) -> Option<String> {
 }
 
 fn from_new_parent(destination: &str, target: &str) -> String {
+    if destination
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent)
+        == target
+    {
+        return ".".into();
+    }
     let mut dirs = destination.split('/').collect::<Vec<_>>();
     dirs.pop();
     let parts = target.split('/').collect::<Vec<_>>();

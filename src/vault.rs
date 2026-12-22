@@ -1165,7 +1165,8 @@ mod tests {
         let (db, tmp) = setup();
         let root = &tmp.root;
         fs::create_dir(root.join("Work")).unwrap();
-        let original = "---\ntags: [Rust, team/docs]\n---\n[other](Other.md)";
+        let original =
+            "---\r\ntitle: Note\r\ntags:\r\n  - Rust\r\n  - team/docs\r\n---\r\n[other](Other.md)";
         let incoming =
             "[[Note#Heading|alias]] ![[Work/Note]] [see](Note.md#part) `[[Note]]` #rust #rusty";
         fs::write(root.join("Work/Note.md"), original).unwrap();
