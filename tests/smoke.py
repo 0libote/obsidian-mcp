@@ -96,6 +96,35 @@ def exercise(root):
     hits = rpc(key, "tools/call", {"name": "search_notes", "arguments": {"query": "classified"}})
     assert "Private.md" not in str(hits), hits
     grant = call("/api/status", opener=web)["grants"][0]
+    edit = {"id": grant["id"], "name": "renamed", "folder": "", "permissions": ["read", "search"]}
+    call("/api/edit", edit, status=401)
+    call("/api/edit", edit, opener=web)
+    updated = call("/api/status", opener=web)["grants"][0]
+    assert all(updated[k] == edit[k] for k in edit), updated
+    result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": "Private.md"}})
+    assert "classified" in str(result), result
+    edit.update(name="edited", folder="Work", permissions=["read"])
+    call("/api/edit", edit, opener=web)
+    tools = [tool["name"] for tool in rpc(key, "tools/list", {})["result"]["tools"]]
+    assert "read_note" in tools and "search_notes" not in tools, tools
+    result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": "Work/Note.md"}})
+    assert "welcome" in str(result), result
+    result = rpc(key, "tools/call", {"name": "search_notes", "arguments": {"query": "saffron"}})
+    assert "error" in result, result
+    for bad in [
+        dict(edit, id="missing"),
+        dict(edit, name=""),
+        dict(edit, name="x" * 101),
+        dict(edit, folder="../Private"),
+        dict(edit, folder="Work/.hidden"),
+        dict(edit, permissions=[]),
+        dict(edit, permissions=["admin"]),
+    ]:
+        call("/api/edit", bad, opener=web, status=400)
+    state = call("/api/status", opener=web)["grants"][0]
+    assert all(state[k] == edit[k] for k in edit), state
+    result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": "Private.md"}})
+    assert "classified" not in str(result), result
     call("/api/revoke", {"id": grant["id"]}, opener=web)
     rpc(key, "tools/list", {}, 401)
     redirect = "http://127.0.0.1:9090/callback"
@@ -116,6 +145,12 @@ def exercise(root):
                                   refresh_token=tokens["refresh_token"]), form=True)
     rpc(tokens["access_token"], "tools/list", {}, 401)
     rpc(rotated["access_token"], "tools/list", {})
+    oauth = next(g for g in call("/api/status", opener=web)["grants"] if g["kind"] == "OAuth")
+    call("/api/edit", {"id": oauth["id"], "name": "oauth-edited", "folder": "Work",
+                       "permissions": ["read"]}, opener=web)
+    assert call("/api/status", opener=web)["grants"][0]["name"] == oauth["name"]
+    tools = [tool["name"] for tool in rpc(rotated["access_token"], "tools/list", {})["result"]["tools"]]
+    assert "read_note" in tools and "search_notes" not in tools, tools
 
 
 def simulate_sync(root):

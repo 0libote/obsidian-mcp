@@ -97,6 +97,7 @@ async fn admin(
         match op.as_str() {
             "status" => status(&app, &db).map_err(|_| "Status query failed".into()),
             "grants" | "approve" => auth::grant(&app, &db, &input, op == "approve"),
+            "edit" => auth::edit_grant(&db, &input),
             "revoke" => {
                 db.execute("DELETE FROM grants WHERE id=?", [field(&input, "id")])
                     .map_err(|_| "Revoke failed")?;
