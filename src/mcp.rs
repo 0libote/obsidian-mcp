@@ -25,18 +25,15 @@ impl Client {
     }
 }
 impl Grant {
-    fn tools(&self) -> impl Iterator<Item = V> {
-        vault::tools()
-            .into_iter()
-            .filter(|(permission, tool)| {
-                self.permissions.iter().any(|p| p == permission)
-                    && (field(tool, "name") != "move_note"
-                        || ["read", "create", "delete"]
-                            .iter()
-                            .all(|required| self.permissions.iter().any(|p| p == required)))
-                    && (matches!(*permission, "read" | "search") || sync::writable())
-            })
-            .map(|(_, tool)| tool)
+    fn tools(&self) -> impl Iterator<Item = &'static vault::ToolSpec> {
+        vault::TOOLS.iter().filter(|tool| {
+            self.permissions.iter().any(|p| p == tool.permission)
+                && (tool.name != "move_note"
+                    || ["read", "create", "delete"]
+                        .iter()
+                        .all(|required| self.permissions.iter().any(|p| p == required)))
+                && (matches!(tool.permission, "read" | "search") || sync::writable())
+        })
     }
 }
 fn denied() -> ErrorData {
@@ -53,7 +50,11 @@ impl ServerHandler for Client {
     ) -> Result<ListToolsResult, ErrorData> {
         let db = self.app.db.lock().map_err(|_| denied())?;
         let grant = self.grant(&db).ok_or_else(denied)?;
-        serde_json::from_value(json!({"tools":grant.tools().collect::<Vec<_>>() }))
+        grant
+            .tools()
+            .map(|tool| serde_json::from_value(tool.definition()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(ListToolsResult::with_all_items)
             .map_err(|_| ErrorData::internal_error("Invalid tool definition", None))
     }
     async fn call_tool(
@@ -66,14 +67,14 @@ impl ServerHandler for Client {
             let db = client.app.db.lock().map_err(|_| denied())?;
             let grant = client.grant(&db).ok_or_else(denied)?;
             let name = request.name.as_ref();
-            if !grant.tools().any(|t| field(&t, "name") == name) {
+            if !grant.tools().any(|t| t.name == name) {
                 return Err(denied());
             }
             let mut result = vault::call(&db, &grant.folder, name, &json!(request.arguments));
             if name == "get_vault_info"
                 && let Ok(info) = &mut result
             {
-                info["tools"] = V::Array(grant.tools().map(|t| t["name"].clone()).collect());
+                info["tools"] = V::Array(grant.tools().map(|t| V::from(t.name)).collect());
             }
             audit(
                 &db,
