@@ -355,28 +355,13 @@ pub fn init(db: &Connection) -> Result<(), String> {
     init_root(db, Path::new(VAULT_DIR))
 }
 
-fn index_note_row(
-    db: &Connection,
-    path: &str,
-    content: &str,
-    hash: &str,
-    size: i64,
-    mtime: i64,
-) -> Result<(), String> {
-    db.prepare_cached(
-        "INSERT INTO notes(path, content, hash, size, mtime)
-         VALUES(?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(path) DO UPDATE SET
-            content = excluded.content,
-            hash = excluded.hash,
-            size = excluded.size,
-            mtime = excluded.mtime",
-    )
-    .map_err(db_err)?
-    .execute(params![path, content, hash, size, mtime])
-    .map_err(db_err)?;
-    Ok(())
-}
+const UPSERT_NOTE: &str = "INSERT INTO notes(path, content, hash, size, mtime)
+    VALUES(?1, ?2, ?3, ?4, ?5)
+    ON CONFLICT(path) DO UPDATE SET
+        content = excluded.content,
+        hash = excluded.hash,
+        size = excluded.size,
+        mtime = excluded.mtime";
 
 fn remove_note_row(db: &Connection, path: &str) -> Result<(), String> {
     db.execute("DELETE FROM notes WHERE path = ?1", params![path])
@@ -416,6 +401,7 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
         };
 
         let mut seen: HashSet<String> = HashSet::new();
+        let mut upsert = None;
         for (rel, full_path) in files {
             let meta = match fs::symlink_metadata(&full_path) {
                 Ok(m) => m,
@@ -451,7 +437,12 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
                 continue;
             }
             let content = String::from_utf8_lossy(&bytes).into_owned();
-            index_note_row(db, &rel, &content, &hash, size, mtime)?;
+            let stmt = match &mut upsert {
+                Some(stmt) => stmt,
+                None => upsert.insert(db.prepare(UPSERT_NOTE).map_err(db_err)?),
+            };
+            stmt.execute(params![rel, content, hash, size, mtime])
+                .map_err(db_err)?;
         }
 
         for old_path in existing.keys() {
@@ -528,14 +519,18 @@ fn index_written_file(
     let full = root.join(normalize_rel(rel_path)?);
     let meta = fs::metadata(&full).map_err(rev_err)?;
     let bytes = content.as_bytes();
-    index_note_row(
-        db,
-        rel_path,
-        content,
-        &revision(bytes),
-        bytes.len() as i64,
-        mtime_nanos(&meta),
+    db.execute(
+        UPSERT_NOTE,
+        params![
+            rel_path,
+            content,
+            revision(bytes),
+            bytes.len() as i64,
+            mtime_nanos(&meta)
+        ],
     )
+    .map_err(db_err)?;
+    Ok(())
 }
 
 fn list_notes(
@@ -1173,7 +1168,8 @@ mod tests {
             "É_xy/A.md",
             "é_%/A.md",
         ] {
-            index_note_row(&db, path, "[[A]] #tag", "hash", 10, 1).unwrap();
+            db.execute(UPSERT_NOTE, params![path, "[[A]] #tag", "hash", 10, 1])
+                .unwrap();
         }
         let search =
             |name, args| call_root(&db, &tmp.root, folder, name, &args).unwrap()["notes"].clone();
@@ -1186,7 +1182,8 @@ mod tests {
             search("search_by_tag", json!({"tag":"tag","after":"É_%/B.md"})),
             json!(["É_%/Sub/C.md"])
         );
-        index_note_row(&db, "É_%/Sub/A.md", "", "hash", 0, 1).unwrap();
+        db.execute(UPSERT_NOTE, params!["É_%/Sub/A.md", "", "hash", 0, 1])
+            .unwrap();
         assert_eq!(search("get_backlinks", links), json!([]));
     }
 
