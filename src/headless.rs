@@ -193,6 +193,10 @@ async fn diagnostic(mut stderr: tokio::process::ChildStderr) -> &'static str {
     }
     let text = String::from_utf8_lossy(&tail).to_ascii_lowercase();
     for code in [
+        "another sync instance is already running for this vault",
+        "no sync configuration found",
+        "encryption key not found",
+        "not logged in",
         "enotfound",
         "eai_again",
         "econnreset",
@@ -206,6 +210,7 @@ async fn diagnostic(mut stderr: tokio::process::ChildStderr) -> &'static str {
         "forbidden",
         "out of memory",
         "certificate has expired",
+        "sync failed",
     ] {
         if text.contains(code) {
             return code;

@@ -305,7 +305,7 @@ else:
     sys.exit(1)
 """)
     (root / "ob").write_text("""#!/bin/sh
-echo "ENOTFOUND private-host.example" >&2
+echo "Another sync instance is already running for this vault. private-host.example" >&2
 echo $$ > sync.pid
 exec sleep 60
 """)
@@ -332,4 +332,4 @@ exec sleep 60
         os.killpg(server.pid, signal.SIGTERM)
         _, logs = server.communicate()
         assert b"private-host.example" not in logs
-    assert b"SIGTERM" in logs and b"enotfound" in logs, logs
+    assert b"SIGTERM" in logs and b"another sync instance" in logs, logs
