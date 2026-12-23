@@ -259,18 +259,21 @@ pub(super) fn search(
     }
     let after = args.get("after").and_then(Value::as_str).unwrap_or("");
     let limit = optional_limit(args, 50, 200);
-    let mut stmt = db
-        .prepare_cached(if scoped {
-            "SELECT path,content FROM notes
-             WHERE path>=max(?1||'/',?2) AND path<?1||'0' AND path<>?2 ORDER BY path"
-        } else {
-            "SELECT path,content FROM notes WHERE path>?1 ORDER BY path"
-        })
-        .map_err(db_err)?;
+    let (mut scoped_stmt, mut root_stmt);
     let mut rows = if scoped {
-        stmt.query([folder, after])
+        // Keep only the root query in the statement cache when grants share a connection.
+        scoped_stmt = db
+            .prepare(
+                "SELECT path,content FROM notes
+                 WHERE path>=max(?1||'/',?2) AND path<?1||'0' AND path<>?2 ORDER BY path",
+            )
+            .map_err(db_err)?;
+        scoped_stmt.query([folder, after])
     } else {
-        stmt.query([after])
+        root_stmt = db
+            .prepare_cached("SELECT path,content FROM notes WHERE path>?1 ORDER BY path")
+            .map_err(db_err)?;
+        root_stmt.query([after])
     }
     .map_err(db_err)?;
     let mut notes = Vec::new();
