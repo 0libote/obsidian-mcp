@@ -798,236 +798,217 @@ pub fn call(db: &Connection, folder: &str, name: &str, args: &Value) -> Result<V
     call_root(db, Path::new(VAULT_DIR), folder, name, args)
 }
 
-pub fn tools() -> Vec<(&'static str, Value)> {
-    let page =
-        json!({"after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}});
-    let mut folders = page.clone();
-    folders["path"] = json!({"type":"string","description":"Vault-relative folder. Defaults to the granted folder."});
-    let mut backlinks = page.clone();
-    backlinks["path"] = json!({"type":"string"});
-    let mut tags = page;
-    tags["tag"] = json!({"type":"string"});
-    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
-        json!({
-            "name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
-        })
-    };
-    vec![
-        (
-            "read",
-            tool(
-                "list_folders",
-                "List immediate child folders.",
-                folders.clone(),
-                &[],
-            ),
-        ),
-        (
-            "read",
-            tool(
-                "list_attachments",
-                "List non-Markdown file paths recursively.",
-                folders,
-                &[],
-            ),
-        ),
-        (
-            "read",
-            tool(
-                "get_vault_info",
-                "Count scoped notes, folders and attachments and list available tools.",
-                json!({"path":{"type":"string","description":"Optional folder within scope."}}),
-                &[],
-            ),
-        ),
-        (
-            "search",
-            tool(
-                "get_backlinks",
-                "List notes linking to a vault-relative Markdown path.",
-                backlinks,
-                &["path"],
-            ),
-        ),
-        (
-            "search",
-            tool(
-                "search_by_tag",
-                "Find exact inline or frontmatter tags, ignoring case and optional leading #.",
-                tags,
-                &["tag"],
-            ),
-        ),
-        (
-            "edit",
-            tool(
-                "patch_note",
-                "Replace a single unique literal passage at the given revision.",
-                json!({"path":{"type":"string"},"revision":{"type":"string"},"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}}),
-                &["path", "revision", "old_text", "new_text"],
-            ),
-        ),
-        (
-            "edit",
-            tool(
-                "move_note",
-                "Move a note to an unused vault-relative .md destination and update in-scope wiki and inline Markdown links.",
-                json!({"path":{"type":"string"},"revision":{"type":"string"},"destination":{"type":"string"}}),
-                &["path", "revision", "destination"],
-            ),
-        ),
-        (
-            "read",
-            json!({
-                "name": "list_notes",
-                "description": "List Markdown notes in the allowed vault folder scope.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"after":{"type":"string","description":"Last path from previous page"},"limit":{"type":"integer","minimum":1,"maximum":200}},
-                    "additionalProperties": false
-                }
-            }),
-        ),
-        (
-            "read",
-            json!({
-                "name": "read_note",
-                "description": "Read a Markdown note and return its content and revision.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Vault-relative path to a .md note within scope."
-                        }
-                    },
-                    "required": ["path"],
-                    "additionalProperties": false
-                }
-            }),
-        ),
-        (
-            "search",
-            json!({
-                "name": "search_notes",
-                "description": "Full-text search indexed Markdown notes within scope.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Text to search for."
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "maximum": 100,
-                            "default": 20
-                        }
-                    },
-                    "required": ["query"],
-                    "additionalProperties": false
-                }
-            }),
-        ),
-        (
-            "create",
-            json!({
-                "name": "create_note",
-                "description": "Create a new Markdown note atomically within scope.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Vault-relative path to a new .md note within scope."
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "Markdown content of the note."
-                        }
-                    },
-                    "required": ["path", "content"],
-                    "additionalProperties": false
-                }
-            }),
-        ),
-        (
-            "edit",
-            json!({
-                "name": "edit_note",
-                "description": "Replace a note's content if its revision matches.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Vault-relative path to a .md note within scope."
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "New Markdown content."
-                        },
-                        "revision": {
-                            "type": "string",
-                            "description": "Current revision returned by read/list."
-                        }
-                    },
-                    "required": ["path", "content", "revision"],
-                    "additionalProperties": false
-                }
-            }),
-        ),
-        (
-            "append",
-            json!({
-                "name": "append_note",
-                "description": "Append content to a note if its revision matches.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Vault-relative path to a .md note within scope."
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "Markdown content to append."
-                        },
-                        "revision": {
-                            "type": "string",
-                            "description": "Current revision returned by read/list."
-                        }
-                    },
-                    "required": ["path", "content", "revision"],
-                    "additionalProperties": false
-                }
-            }),
-        ),
-        (
-            "delete",
-            json!({
-                "name": "delete_note",
-                "description": "Move a note to the vault trash if its revision matches.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "Vault-relative path to a .md note within scope."
-                        },
-                        "revision": {
-                            "type": "string",
-                            "description": "Current revision returned by read/list."
-                        }
-                    },
-                    "required": ["path", "revision"],
-                    "additionalProperties": false
-                }
-            }),
-        ),
-    ]
+pub struct ToolSpec {
+    pub permission: &'static str,
+    pub name: &'static str,
+    description: &'static str,
+    properties: fn() -> Value,
+    required: Option<&'static [&'static str]>,
 }
+
+impl ToolSpec {
+    pub fn definition(&self) -> Value {
+        let mut schema = json!({"type":"object","additionalProperties":false});
+        schema["properties"] = (self.properties)();
+        if let Some(required) = self.required {
+            schema["required"] = json!(required);
+        }
+        let mut tool = json!({"name":self.name,"description":self.description});
+        tool["inputSchema"] = schema;
+        tool
+    }
+}
+
+fn page() -> Value {
+    json!({"after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}})
+}
+
+fn folder_properties() -> Value {
+    let mut properties = page();
+    properties["path"] = json!({"type":"string","description":"Vault-relative folder. Defaults to the granted folder."});
+    properties
+}
+
+pub static TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        permission: "read",
+        name: "list_folders",
+        description: "List immediate child folders.",
+        properties: folder_properties,
+        required: Some(&[]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "list_attachments",
+        description: "List non-Markdown file paths recursively.",
+        properties: folder_properties,
+        required: Some(&[]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "get_vault_info",
+        description: "Count scoped notes, folders and attachments and list available tools.",
+        properties: || json!({"path":{"type":"string","description":"Optional folder within scope."}}),
+        required: Some(&[]),
+    },
+    ToolSpec {
+        permission: "search",
+        name: "get_backlinks",
+        description: "List notes linking to a vault-relative Markdown path.",
+        properties: || {
+            let mut p = page();
+            p["path"] = json!({"type":"string"});
+            p
+        },
+        required: Some(&["path"]),
+    },
+    ToolSpec {
+        permission: "search",
+        name: "search_by_tag",
+        description: "Find exact inline or frontmatter tags, ignoring case and optional leading #.",
+        properties: || {
+            let mut p = page();
+            p["tag"] = json!({"type":"string"});
+            p
+        },
+        required: Some(&["tag"]),
+    },
+    ToolSpec {
+        permission: "edit",
+        name: "patch_note",
+        description: "Replace a single unique literal passage at the given revision.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}}),
+        required: Some(&["path", "revision", "old_text", "new_text"]),
+    },
+    ToolSpec {
+        permission: "edit",
+        name: "move_note",
+        description: "Move a note to an unused vault-relative .md destination and update in-scope wiki and inline Markdown links.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"destination":{"type":"string"}}),
+        required: Some(&["path", "revision", "destination"]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "list_notes",
+        description: "List Markdown notes in the allowed vault folder scope.",
+        properties: || json!({"after":{"type":"string","description":"Last path from previous page"},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+        required: None,
+    },
+    ToolSpec {
+        permission: "read",
+        name: "read_note",
+        description: "Read a Markdown note and return its content and revision.",
+        properties: || {
+            json!({
+                "path": {
+                    "type": "string",
+                    "description": "Vault-relative path to a .md note within scope."
+                }
+            })
+        },
+        required: Some(&["path"]),
+    },
+    ToolSpec {
+        permission: "search",
+        name: "search_notes",
+        description: "Full-text search indexed Markdown notes within scope.",
+        properties: || {
+            json!({
+                "query": {
+                    "type": "string",
+                    "description": "Text to search for."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 20
+                }
+            })
+        },
+        required: Some(&["query"]),
+    },
+    ToolSpec {
+        permission: "create",
+        name: "create_note",
+        description: "Create a new Markdown note atomically within scope.",
+        properties: || {
+            json!({
+                "path": {
+                    "type": "string",
+                    "description": "Vault-relative path to a new .md note within scope."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Markdown content of the note."
+                }
+            })
+        },
+        required: Some(&["path", "content"]),
+    },
+    ToolSpec {
+        permission: "edit",
+        name: "edit_note",
+        description: "Replace a note's content if its revision matches.",
+        properties: || {
+            json!({
+                "path": {
+                    "type": "string",
+                    "description": "Vault-relative path to a .md note within scope."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "New Markdown content."
+                },
+                "revision": {
+                    "type": "string",
+                    "description": "Current revision returned by read/list."
+                }
+            })
+        },
+        required: Some(&["path", "content", "revision"]),
+    },
+    ToolSpec {
+        permission: "append",
+        name: "append_note",
+        description: "Append content to a note if its revision matches.",
+        properties: || {
+            json!({
+                "path": {
+                    "type": "string",
+                    "description": "Vault-relative path to a .md note within scope."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Markdown content to append."
+                },
+                "revision": {
+                    "type": "string",
+                    "description": "Current revision returned by read/list."
+                }
+            })
+        },
+        required: Some(&["path", "content", "revision"]),
+    },
+    ToolSpec {
+        permission: "delete",
+        name: "delete_note",
+        description: "Move a note to the vault trash if its revision matches.",
+        properties: || {
+            json!({
+                "path": {
+                    "type": "string",
+                    "description": "Vault-relative path to a .md note within scope."
+                },
+                "revision": {
+                    "type": "string",
+                    "description": "Current revision returned by read/list."
+                }
+            })
+        },
+        required: Some(&["path", "revision"]),
+    },
+];
 
 pub fn watch(db: Arc<Mutex<Connection>>) {
     use notify::{EventKind, RecursiveMode, Watcher};
@@ -1272,8 +1253,7 @@ mod tests {
 
     #[test]
     fn tools_have_permissions_and_schemas() {
-        let listed = tools();
-        let perms: Vec<&str> = listed.iter().map(|(p, _)| *p).collect();
+        let perms: Vec<_> = TOOLS.iter().map(|tool| tool.permission).collect();
         assert_eq!(
             perms,
             vec![
@@ -1281,7 +1261,8 @@ mod tests {
                 "search", "create", "edit", "append", "delete"
             ]
         );
-        for (_, def) in listed {
+        for tool in TOOLS {
+            let def = tool.definition();
             assert!(def.get("name").and_then(Value::as_str).is_some());
             assert!(def.get("description").and_then(Value::as_str).is_some());
             assert!(def.get("inputSchema").is_some());
