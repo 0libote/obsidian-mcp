@@ -363,7 +363,7 @@ fn index_note_row(
     size: i64,
     mtime: i64,
 ) -> Result<(), String> {
-    db.execute(
+    db.prepare_cached(
         "INSERT INTO notes(path, content, hash, size, mtime)
          VALUES(?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(path) DO UPDATE SET
@@ -371,8 +371,9 @@ fn index_note_row(
             hash = excluded.hash,
             size = excluded.size,
             mtime = excluded.mtime",
-        params![path, content, hash, size, mtime],
     )
+    .map_err(db_err)?
+    .execute(params![path, content, hash, size, mtime])
     .map_err(db_err)?;
     Ok(())
 }
