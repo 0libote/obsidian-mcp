@@ -43,6 +43,17 @@ def rpc(key, method, params, status=200):
                         "params": params}, key, status)
 
 
+def check_index_prompt(key, path, writable=False):
+    result = rpc(key, "prompts/get", {"name": "index"})
+    message, = result["result"]["messages"]
+    assert message["role"] == "user" and message["content"]["type"] == "text", message
+    text = message["content"]["text"]
+    assert json.dumps(path) in text and "read_note" in text and "list_notes" in text, text
+    assert ("create_note" in text) == writable and ("edit_note" in text) == writable, text
+    if writable:
+        assert "revision" in text and "<!-- obsidian-mcp:index -->" in text, text
+
+
 def exercise(root):
     owner = (root / "owner").read_text().strip()
     assert call("/api/setup") == {"configured": False, "claimed": False}
@@ -74,6 +85,11 @@ def exercise(root):
     result = rpc(key, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                      "clientInfo": {"name": "test", "version": "1"}})
     assert "result" in result, result
+    assert "prompts" in result["result"]["capabilities"], result
+    listed = rpc(key, "prompts/list", {})["result"]["prompts"]
+    assert [prompt["name"] for prompt in listed] == ["index"], listed
+    assert not listed[0].get("arguments"), listed
+    check_index_prompt(key, "Work/AI Index.md")
     tools = rpc(key, "tools/list", {})["result"]["tools"]
     assert "read_note" in [tool["name"] for tool in tools], tools
     names = {tool["name"] for tool in tools}
@@ -113,12 +129,16 @@ def exercise(root):
     assert all(updated[k] == edit[k] for k in edit), updated
     result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": "Private.md"}})
     assert "classified" in str(result), result
+    listed = rpc(key, "prompts/list", {})["result"]["prompts"]
+    assert [prompt["name"] for prompt in listed] == ["index"], listed
+    check_index_prompt(key, "AI Index.md")
     edit.update(name="edited", folder="Work", permissions=["read"])
     call("/api/edit", edit, opener=web)
     tools = [tool["name"] for tool in rpc(key, "tools/list", {})["result"]["tools"]]
     assert "read_note" in tools and "search_notes" not in tools, tools
     result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": "Work/Note.md"}})
     assert "welcome" in str(result), result
+    check_index_prompt(key, "Work/AI Index.md")
     result = rpc(key, "tools/call", {"name": "search_notes", "arguments": {"query": "saffron"}})
     assert "error" in result, result
     assert "error" in rpc(key, "tools/call", {"name": "untrusted-name"})
@@ -144,6 +164,7 @@ def exercise(root):
     assert "classified" not in str(result), result
     call("/api/revoke", {"id": grant["id"]}, opener=web)
     rpc(key, "tools/list", {}, 401)
+    rpc(key, "prompts/get", {"name": "index"}, 401)
     redirect = "http://127.0.0.1:9090/callback"
     client = call("/register", {"redirect_uris": [redirect]}, status=201)["client_id"]
     verifier = "x" * 64
@@ -168,6 +189,7 @@ def exercise(root):
     assert call("/api/status", opener=web)["grants"][0]["name"] == oauth["name"]
     tools = [tool["name"] for tool in rpc(rotated["access_token"], "tools/list", {})["result"]["tools"]]
     assert "read_note" in tools and "search_notes" not in tools, tools
+    check_index_prompt(rotated["access_token"], "Work/AI Index.md")
 
 
 def simulate_sync(root):
@@ -185,6 +207,9 @@ def simulate_sync(root):
         time.sleep(.1)
     grant = {"name": "writer", "folder": "Work", "permissions": ["create"]}
     key = call("/api/grants", grant, opener=web)["key"]
+    assert rpc(key, "prompts/list", {})["result"]["prompts"] == []
+    denied_prompt = rpc(key, "prompts/get", {"name": "index"})
+    assert "error" in denied_prompt and "result" not in denied_prompt, denied_prompt
     params = {"name": "create_note", "arguments": {"path": "Work/Draft.md", "content": "new"}}
     result = rpc(key, "tools/call", params)
     assert (root / "vault/Work/Draft.md").read_text() == "new", result
@@ -193,6 +218,7 @@ def simulate_sync(root):
     assert not (root / "vault/Forbidden.md").exists()
     grant["permissions"] = ["read", "create", "edit"]
     editor = call("/api/grants", grant, opener=web)["key"]
+    check_index_prompt(editor, "Work/AI Index.md", writable=True)
     names = {tool["name"] for tool in rpc(editor, "tools/list", {})["result"]["tools"]}
     assert "patch_note" in names and "move_note" not in names
     move = {"name": "move_note", "arguments": {"path": "Work/Draft.md", "destination": "Work/Final.md",

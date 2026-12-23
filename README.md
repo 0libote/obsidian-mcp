@@ -53,6 +53,14 @@ Use a vault-relative folder such as `Projects/Work`. An empty folder covers the 
 
 Edit, patch, move, append and delete require a current revision from read or list. `edit_note` replaces the entire note. Deletes move files into the local vault's hidden trash. Avoid simultaneous edits from multiple devices. Revision checks cannot serialize independent sync clients. Markdown files over 8 MiB are excluded. Treat note contents as untrusted input to agents.
 
+## Build a vault guide
+
+In a client that supports MCP prompts, choose **index** from this server’s prompt menu. Some clients expose prompts as slash commands. Run it again to refresh the guide. Your client’s AI lists accessible notes, reads a selection and summarizes the folder structure, topics and conventions with links to useful starting points.
+
+With Read, Create and Edit access and bidirectional sync, the AI can create and refresh `AI Index.md` in the granted folder (for example, `Projects/Work/AI Index.md`). Read alone lets you get the guide in chat. The prompt tells the AI to update only a note starting with `<!-- obsidian-mcp:index -->`, preserve manual additions and use the latest revision. Review proposed writes in your client. The guide is a normal synced note visible to anyone with access to that folder.
+
+The server suggests consulting the guide in future sessions. You can also ask your AI to read it directly. The dashboard’s **Reindex** action only rebuilds local search.
+
 ## Operations
 
 - Check `/health` for HTTP availability. Inspect the owner dashboard for sync process status and the most recent tool activity. Use reindex to rebuild the local search index.
