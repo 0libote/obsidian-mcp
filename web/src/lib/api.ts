@@ -16,6 +16,14 @@ export interface Status {
   notes: number;
   grants: Grant[];
   events: string[];
+  usage: {
+    operation: string;
+    calls: number;
+    failures: number;
+    denials: number;
+    avgMs: number | null;
+    maxMs: number | null;
+  }[];
 }
 
 export interface LoginInput {
@@ -128,6 +136,7 @@ export async function fetchStatus(): Promise<Status> {
             kind: String(grant.kind ?? 'grant'),
           }))
       : [],
+    usage: Array.isArray(raw.usage) ? raw.usage : [],
     events: Array.isArray(raw.events) ? raw.events.map(String) : [],
   };
 }

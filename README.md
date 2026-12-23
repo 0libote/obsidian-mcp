@@ -61,6 +61,12 @@ Edit, patch, move, append and delete require a current revision from read or lis
 - Update with `git pull --ff-only` followed by `docker compose up -d --build`. Keep the volume. Removing it loses local state.
 - Save your WebUI credentials in a password manager. Replacing the setup key file cannot reset an existing account.
 
+## MCP usage
+
+The owner dashboard shows cumulative calls, failures, permission denials, and average and maximum duration per tool and for `tools/list`. Totals start when tracking is installed, cover all clients, and persist in SQLite across restarts. Calls and timings include failures and denials. Unknown tool names share one `unknown` row. Requests rejected before reaching a tool handler are excluded.
+
+Recent activity shows the client name, operation, outcome and duration for individual calls. The dashboard shows the latest 40 of 500 retained events. Durations measure server handler time through the operation, including worker and database waits inside the handler, excluding logging and network time. Usage logs omit arguments, results, error text and credentials.
+
 ## Development
 
 Use Rust 1.98, Bun 1.5 and Linux. The production image installs Node 24 for the official CLI. Local tests use a simulated Sync process and temporary data. Leave port 8731 free.

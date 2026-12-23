@@ -86,6 +86,16 @@ def exercise(root):
         assert "classified" not in str(result), result
         if path == "Work/Note.md":
             assert "welcome" in str(result), result
+    status = call("/api/status", opener=web)
+    usage = {row["operation"]: row for row in status["usage"]}
+    assert usage["tools/list"]["calls"] == 1
+    assert usage["delete_note"]["calls"] == 0 and usage["delete_note"]["avgMs"] is None
+    reads = usage["read_note"]
+    assert (reads["calls"], reads["failures"], reads["denials"]) == (4, 3, 0), reads
+    durations = [float(event.split()[-2]) for event in status["events"]
+                 if " · read_note · " in event and event.endswith(" ms")]
+    assert len(durations) == 4 and min(durations) >= 0
+    assert abs(sum(durations) / 4 - reads["avgMs"]) < 1e-6 and max(durations) == reads["maxMs"]
     (root / "vault/Work/New.md").write_text("saffron")
     for _ in range(50):
         hits = rpc(key, "tools/call", {"name": "search_notes", "arguments": {"query": "saffron"}})
@@ -111,6 +121,13 @@ def exercise(root):
     assert "welcome" in str(result), result
     result = rpc(key, "tools/call", {"name": "search_notes", "arguments": {"query": "saffron"}})
     assert "error" in result, result
+    assert "error" in rpc(key, "tools/call", {"name": "untrusted-name"})
+    status = call("/api/status", opener=web)
+    usage = {row["operation"]: row for row in status["usage"]}
+    assert usage["search_notes"]["denials"] == 1 and usage["unknown"]["denials"] == 1
+    assert "search_notes · denied" in str(status["events"])
+    for private in [key, "Private.md", "classified", "welcome", "saffron", "untrusted-name"]:
+        assert private not in str(status["events"]) + str(usage)
     for bad in [
         dict(edit, id="missing"),
         dict(edit, name=""),

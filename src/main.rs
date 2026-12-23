@@ -143,7 +143,8 @@ fn status(app: &App, db: &Connection) -> rusqlite::Result<V> {
         "sync":sync::status(), "configured":sync::configured(),
         "notes":vault::count(db),
         "grants":grants,
-        "events":events
+        "events":events,
+        "usage":mcp::usage(db)?
     }))
 }
 
@@ -191,6 +192,7 @@ async fn main() {
  CREATE TABLE IF NOT EXISTS events(time TEXT,event TEXT);
  CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, redirects TEXT, created INTEGER DEFAULT(unixepoch()));
  CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY,name TEXT,folder TEXT,permissions TEXT,kind TEXT,token TEXT UNIQUE,expires INTEGER,client TEXT,redirect TEXT,challenge TEXT,code TEXT UNIQUE,refresh TEXT UNIQUE,refresh_until INTEGER);").unwrap();
+    mcp::init(&db).unwrap();
     owner::init(&db);
     vault::init(&db).unwrap();
     let db = Arc::new(Mutex::new(db));

@@ -131,6 +131,31 @@
         <p>No activity recorded.</p>
       {/each}
     </section>
+    <section>
+      <div class="bar">
+        <h2>MCP usage</h2>
+        <small>All clients · All time</small>
+      </div>
+      <div class="usage">
+        <table aria-label="MCP usage">
+          <thead>
+            <tr><th>Operation</th><th>Calls</th><th>Failed</th><th>Denied</th><th>Avg (ms)</th><th>Max (ms)</th></tr>
+          </thead>
+          <tbody>
+            {#each status.usage as row (row.operation)}
+              <tr>
+                <th scope="row"><code>{row.operation}</code></th>
+                <td>{row.calls.toLocaleString()}</td>
+                <td class={{ issue: row.failures > 0 }}>{row.failures.toLocaleString()}</td>
+                <td class={{ issue: row.denials > 0 }}>{row.denials.toLocaleString()}</td>
+                <td>{row.avgMs?.toFixed(3) ?? '—'}</td>
+                <td>{row.maxMs?.toFixed(3) ?? '—'}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </section>
   </main>
   {#if editor}
     <GrantDialog grant={editor === 'new' ? undefined : editor} onDismiss={() => editor = null} onRefresh={refresh} {onExpired} />
@@ -165,7 +190,13 @@
   dd, .grant > div, .event span { min-width: 0; overflow-wrap: anywhere; }
   .grant { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; }
   .actions { display: flex; gap: 8px; }
-  [role=alert] { color: #ffadad; }
+  .usage { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 10px 0 10px 16px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--line); }
+  th { font-weight: 500; }
+  th:first-child { text-align: left; padding-left: 0; }
+  thead { color: var(--muted); font-size: 13px; }
+  .issue, [role=alert] { color: #ffadad; }
   button, .dashboard :global(.copy-btn) {
     border: 1px solid #424349; background: #202124; color: inherit; box-shadow: none;
     border-radius: 6px; padding: 6px 11px; flex-shrink: 0; font-size: 13px; font-weight: 500;
