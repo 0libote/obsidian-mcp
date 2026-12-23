@@ -226,25 +226,30 @@ pub(super) fn search(
     name: &str,
     args: &serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
-    let prefix = if folder.is_empty() {
-        String::new()
-    } else {
-        format!("{folder}/")
-    };
+    // In binary path order, '0' immediately follows '/', bounding exactly the descendants.
+    let scoped = !folder.is_empty();
     let mut tag = String::new();
     let mut links = None;
     if name == "get_backlinks" {
         let path = arg_str(args, "path")?;
         validate_note_path(path, folder)?;
         let basename = path.rsplit('/').next().unwrap();
-        let unique: bool = db
-            .query_row(
-                "SELECT count(*)=1 AND max(path)=?3 FROM notes
-             WHERE instr(path,?1)=1 AND (path=?2 OR substr(path,-length(?2)-1)='/'||?2)",
-                params![prefix, basename, path],
+        let unique = if scoped {
+            db.query_row(
+                "SELECT count(*)=1 AND max(path)=?2 FROM notes
+                 WHERE path>=?1||'/' AND path<?1||'0' AND substr(path,-length(?3)-1)='/'||?3",
+                [folder, path, basename],
                 |r| r.get(0),
             )
-            .map_err(db_err)?;
+        } else {
+            db.query_row(
+                "SELECT count(*)=1 AND max(path)=?1 FROM notes
+                 WHERE path=?2 OR substr(path,-length(?2)-1)='/'||?2",
+                [path, basename],
+                |r| r.get(0),
+            )
+        }
+        .map_err(db_err)?;
         links = Some(Links { path, unique });
     } else {
         tag = arg_str(args, "tag")?.trim_start_matches('#').to_lowercase();
@@ -255,11 +260,19 @@ pub(super) fn search(
     let after = args.get("after").and_then(Value::as_str).unwrap_or("");
     let limit = optional_limit(args, 50, 200);
     let mut stmt = db
-        .prepare_cached(
-            "SELECT path,content FROM notes WHERE instr(path,?1)=1 AND path>?2 ORDER BY path",
-        )
+        .prepare_cached(if scoped {
+            "SELECT path,content FROM notes
+             WHERE path>=max(?1||'/',?2) AND path<?1||'0' AND path<>?2 ORDER BY path"
+        } else {
+            "SELECT path,content FROM notes WHERE path>?1 ORDER BY path"
+        })
         .map_err(db_err)?;
-    let mut rows = stmt.query(params![prefix, after]).map_err(db_err)?;
+    let mut rows = if scoped {
+        stmt.query([folder, after])
+    } else {
+        stmt.query([after])
+    }
+    .map_err(db_err)?;
     let mut notes = Vec::new();
     while let Some(row) = rows.next().map_err(db_err)? {
         let path: String = row.get(0).map_err(db_err)?;
