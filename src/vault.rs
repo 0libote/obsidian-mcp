@@ -1161,6 +1161,35 @@ mod tests {
     }
 
     #[test]
+    fn metadata_pages_and_short_links_stay_inside_the_literal_folder() {
+        let (db, tmp) = setup();
+        let folder = "É_%";
+        for path in [
+            "É_%/A.md",
+            "É_%/B.md",
+            "É_%/Sub/C.md",
+            "É_%0/A.md",
+            "É_xy/A.md",
+            "é_%/A.md",
+        ] {
+            index_note_row(&db, path, "[[A]] #tag", "hash", 10, 1).unwrap();
+        }
+        let search =
+            |name, args| call_root(&db, &tmp.root, folder, name, &args).unwrap()["notes"].clone();
+        let links = json!({"path":"É_%/A.md"});
+        assert_eq!(
+            search("get_backlinks", links.clone()),
+            json!(["É_%/B.md", "É_%/Sub/C.md"])
+        );
+        assert_eq!(
+            search("search_by_tag", json!({"tag":"tag","after":"É_%/B.md"})),
+            json!(["É_%/Sub/C.md"])
+        );
+        index_note_row(&db, "É_%/Sub/A.md", "", "hash", 0, 1).unwrap();
+        assert_eq!(search("get_backlinks", links), json!([]));
+    }
+
+    #[test]
     fn scoped_metadata_and_link_preserving_move() {
         let (db, tmp) = setup();
         let root = &tmp.root;
