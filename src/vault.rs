@@ -855,6 +855,10 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
+    pub fn requires_write(&self) -> bool {
+        !matches!(self.permission, "read" | "search")
+    }
+
     pub fn definition(&self) -> Value {
         let mut schema = json!({"type":"object","additionalProperties":false});
         schema["properties"] = (self.properties)();

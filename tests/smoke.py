@@ -165,7 +165,7 @@ def exercise(root):
     assert "error" in rpc(key, "tools/call", {"name": "untrusted-name"})
     status = call("/api/status", opener=web)
     usage = {row["operation"]: row for row in status["usage"]}
-    assert usage["search_notes"]["denials"] == 1 and usage["unknown"]["denials"] == 1
+    assert usage["search_notes"]["denials"] == 1 and usage["unknown"]["failures"] == 1
     assert "search_notes · denied" in str(status["events"])
     for private in [key, "Private.md", "classified", "welcome", "saffron", "untrusted-name"]:
         assert private not in str(status["events"]) + str(usage)
@@ -258,6 +258,28 @@ def simulate_sync(root):
     mover = call("/api/grants", grant, opener=web)["key"]
     moved = rpc(mover, "tools/call", move)
     assert (root / "vault/Work/Final.md").read_text() == "new", moved
+    os.kill(int((root / "sync.pid").read_text()), signal.SIGTERM)
+    for _ in range(50):
+        if "Running" not in call("/api/status", opener=web)["sync"]:
+            break
+        time.sleep(.05)
+    assert "Running" not in call("/api/status", opener=web)["sync"]
+    read = rpc(editor, "tools/call", {"name": "read_note", "arguments": {"path": "Work/Final.md"}})["result"]
+    assert read["structuredContent"]["content"] == "new", read
+    names = {tool["name"] for tool in rpc(editor, "tools/list", {})["result"]["tools"]}
+    assert "edit_note" in names, names
+    failed = rpc(editor, "tools/call", {"name": "edit_note", "arguments": {
+        "path": "Work/Final.md", "content": "edited",
+        "revision": read["structuredContent"]["revision"]}})["result"]
+    assert failed["isError"] is True, failed
+    error = failed["structuredContent"]
+    assert "Sync" in error["error"] and error["retryable"] is True and error["retry_after_seconds"] == 30, error
+    assert (root / "vault/Work/Final.md").read_text() == "new"
+    denied = rpc(key, "tools/call", {"name": "edit_note", "arguments": {
+        "path": "Work/Final.md", "content": "unauthorized",
+        "revision": read["structuredContent"]["revision"]}})
+    assert "error" in denied and "result" not in denied, denied
+    assert (root / "vault/Work/Final.md").read_text() == "new"
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -282,11 +304,15 @@ elif args[0] == "sync-config":
 else:
     sys.exit(1)
 """)
-    (root / "ob").write_text("#!/bin/sh\nexec sleep 60\n")
+    (root / "ob").write_text("""#!/bin/sh
+echo "ENOTFOUND private-host.example" >&2
+echo $$ > sync.pid
+exec sleep 60
+""")
     for name in ["node", "ob"]:
         (root / name).chmod(0o700)
     server = subprocess.Popen([Path("target/debug/obsidian-mcp").resolve()], cwd=root,
-                              start_new_session=True, env=dict(os.environ, HOME=tmp, PUBLIC_URL=origin, LISTEN_ADDR="127.0.0.1:8731",
+                              start_new_session=True, stderr=subprocess.PIPE, env=dict(os.environ, HOME=tmp, PUBLIC_URL=origin, LISTEN_ADDR="127.0.0.1:8731",
                               PATH=tmp + os.pathsep + os.environ["PATH"]))
     try:
         for _ in range(100):
@@ -299,7 +325,11 @@ else:
             time.sleep(.05)
         exercise(root)
         simulate_sync(root)
+        usage = {r["operation"]: r for r in call("/api/status", opener=web)["usage"]}
+        assert usage["edit_note"]["failures"] == usage["edit_note"]["denials"] == 1
         print("MCP, scope isolation, revocation and OAuth checks passed")
     finally:
         os.killpg(server.pid, signal.SIGTERM)
-        server.wait()
+        _, logs = server.communicate()
+        assert b"private-host.example" not in logs
+    assert b"SIGTERM" in logs and b"enotfound" in logs, logs

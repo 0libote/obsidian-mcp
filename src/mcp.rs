@@ -81,8 +81,19 @@ struct Grant {
     permissions: Vec<String>,
 }
 impl Client {
-    fn grant(&self, db: &Connection) -> Option<Grant> {
-        db.query_row("SELECT name,folder,permissions FROM grants WHERE token=? AND (expires IS NULL OR expires>unixepoch())",[&self.token],|r|Ok(Grant{name:r.get(0)?,folder:r.get(1)?,permissions:serde_json::from_str(&r.get::<_,String>(2)?).unwrap_or_default()})).ok()
+    fn grant(&self, db: &Connection) -> Result<Grant, ErrorData> {
+        let (name, folder, permissions) = db.query_row(
+            "SELECT name,folder,permissions FROM grants WHERE token=? AND (expires IS NULL OR expires>unixepoch())",
+            [&self.token], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?))
+        ).map_err(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => denied(),
+            _ => database_error(),
+        })?;
+        Ok(Grant {
+            name,
+            folder,
+            permissions: serde_json::from_str(&permissions).map_err(|_| database_error())?,
+        })
     }
 }
 impl Grant {
@@ -115,16 +126,22 @@ If the inventory is empty or incomplete, or the target exists without the marker
         prompt
     }
 
-    fn tools(&self) -> impl Iterator<Item = &'static vault::ToolSpec> {
-        vault::TOOLS.iter().filter(|tool| {
-            self.permissions.iter().any(|p| p == tool.permission)
-                && (tool.name != "move_note"
-                    || ["read", "create", "delete"]
-                        .iter()
-                        .all(|required| self.permissions.iter().any(|p| p == required)))
-                && (matches!(tool.permission, "read" | "search") || sync::writable())
-        })
+    fn permits(&self, tool: &vault::ToolSpec) -> bool {
+        self.permissions.iter().any(|p| p == tool.permission)
+            && (tool.name != "move_note"
+                || ["read", "create", "delete"]
+                    .iter()
+                    .all(|required| self.permissions.iter().any(|p| p == required)))
     }
+
+    fn tools(&self) -> impl Iterator<Item = &'static vault::ToolSpec> {
+        vault::TOOLS
+            .iter()
+            .filter(|tool| self.permits(tool) && (!tool.requires_write() || sync::bidirectional()))
+    }
+}
+fn database_error() -> ErrorData {
+    ErrorData::internal_error("Cannot load client access settings", None)
 }
 fn denied() -> ErrorData {
     ErrorData::invalid_request("Access denied", None)
@@ -140,8 +157,8 @@ impl ServerHandler for Client {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
-        let db = self.app.db.lock().map_err(|_| denied())?;
-        let grant = self.grant(&db).ok_or_else(denied)?;
+        let db = self.app.db.lock().map_err(|_| database_error())?;
+        let grant = self.grant(&db)?;
         let prompts = if grant.can_read() {
             vec![Prompt::new(
                 "index",
@@ -159,8 +176,8 @@ impl ServerHandler for Client {
         request: GetPromptRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, ErrorData> {
-        let db = self.app.db.lock().map_err(|_| denied())?;
-        let grant = self.grant(&db).ok_or_else(denied)?;
+        let db = self.app.db.lock().map_err(|_| database_error())?;
+        let grant = self.grant(&db)?;
         if !grant.can_read() {
             return Err(denied());
         }
@@ -182,8 +199,8 @@ impl ServerHandler for Client {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let start = Instant::now();
-        let db = self.app.db.lock().map_err(|_| denied())?;
-        let grant = self.grant(&db).ok_or_else(denied)?;
+        let db = self.app.db.lock().map_err(|_| database_error())?;
+        let grant = self.grant(&db)?;
         let result = grant
             .tools()
             .map(|tool| serde_json::from_value(tool.definition()))
@@ -207,16 +224,30 @@ impl ServerHandler for Client {
         let start = Instant::now();
         let client = self.clone();
         tokio::task::spawn_blocking(move || {
-            let db = client.app.db.lock().map_err(|_| denied())?;
-            let grant = client.grant(&db).ok_or_else(denied)?;
+            let db = client.app.db.lock().map_err(|_| database_error())?;
+            let grant = client.grant(&db)?;
             let name = request.name.as_ref();
-            if !grant.tools().any(|t| t.name == name) {
-                let operation = vault::TOOLS
-                    .iter()
-                    .find(|t| t.name == name)
-                    .map_or("unknown", |t| t.name);
-                record(&db, &grant, operation, "denied", start);
+            let Some(tool) = vault::TOOLS.iter().find(|t| t.name == name) else {
+                record(&db, &grant, "unknown", "failed", start);
+                return Err(ErrorData::invalid_params("Unknown tool", None));
+            };
+            if !grant.permits(tool) {
+                record(&db, &grant, name, "denied", start);
                 return Err(denied());
+            }
+            let bidirectional = sync::bidirectional();
+            if tool.requires_write() && (!bidirectional || !sync::running()) {
+                let error = if bidirectional {
+                    json!({
+                        "error": format!("Obsidian Sync is temporarily unavailable. No changes made. Retry in {} seconds.", sync::RETRY_SECONDS),
+                        "retryable": true,
+                        "retry_after_seconds": sync::RETRY_SECONDS
+                    })
+                } else {
+                    json!({"error": "Writes require bidirectional Obsidian Sync.", "retryable": false})
+                };
+                record(&db, &grant, name, "failed", start);
+                return Ok(CallToolResult::structured_error(error).into());
             }
             let mut result = vault::call(&db, &grant.folder, name, &json!(request.arguments));
             if name == "index_vault"
@@ -244,7 +275,7 @@ impl ServerHandler for Client {
             })
         })
         .await
-        .map_err(|_| denied())?
+        .map_err(|_| ErrorData::internal_error("Tool execution failed", None))?
     }
 }
 pub async fn handle(State(app): State<App>, request: axum::extract::Request) -> Response {
@@ -252,9 +283,17 @@ pub async fn handle(State(app): State<App>, request: axum::extract::Request) -> 
         app: app.clone(),
         token: hash(bearer(request.headers())),
     };
-    if request.headers().get("authorization").is_none()
-        || !app.db.lock().is_ok_and(|db| client.grant(&db).is_some())
+    let access = app
+        .db
+        .lock()
+        .map_err(|_| database_error())
+        .and_then(|db| client.grant(&db));
+    if let Err(err) = &access
+        && err.code == rmcp::model::ErrorCode::INTERNAL_ERROR
     {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if request.headers().get("authorization").is_none() || access.is_err() {
         return (
             StatusCode::UNAUTHORIZED,
             [(

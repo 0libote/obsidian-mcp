@@ -65,6 +65,7 @@ The server suggests consulting the guide in future sessions. You can also ask yo
 
 ## Operations
 
+- During a Sync restart, reads remain available and authorized bidirectional writes return a retryable tool error with a 30-second delay. No write is applied. Check `docker compose logs obsidian-mcp` for the exit status and any recognized diagnostic. Raw CLI output is kept out of logs.
 - Check `/health` for HTTP availability. Inspect the owner dashboard for sync process status and the most recent tool activity. Use reindex to rebuild the local search index.
 - The Docker volume at `/data` holds decrypted notes, the index, grants, WebUI account, trash and Headless session state. Use encrypted host storage and restrict access to Docker. Sync is not a backup.
 - Stop the service with `docker compose stop` before taking a consistent volume snapshot. Restore the complete volume with the same image and owner UID 1000. Preserve a separate copy of newer notes before restoring.

@@ -7,12 +7,13 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::Notify,
     time::{sleep, timeout},
 };
 
+pub const RETRY_SECONDS: u64 = 30;
 static WAKE: Notify = Notify::const_new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static WRITES: AtomicBool = AtomicBool::new(false);
@@ -165,18 +166,52 @@ pub fn status() -> String {
     if !configured() {
         return "Not connected".into();
     }
-    if !RUNNING.load(Ordering::Acquire) {
+    if !running() {
         return "Sync starting or retrying".into();
     }
-    if writable() {
+    if bidirectional() {
         "Running · bidirectional"
     } else {
         "Running · pull only"
     }
     .into()
 }
-pub fn writable() -> bool {
-    RUNNING.load(Ordering::Acquire) && WRITES.load(Ordering::Acquire)
+pub fn running() -> bool {
+    RUNNING.load(Ordering::Acquire)
+}
+pub fn bidirectional() -> bool {
+    WRITES.load(Ordering::Acquire)
+}
+
+// Classify stderr locally because CLI messages can contain private vault paths and credentials.
+async fn diagnostic(mut stderr: tokio::process::ChildStderr) -> &'static str {
+    let mut buf = [0; 4096];
+    let mut tail = Vec::new();
+    while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+        tail.extend_from_slice(&buf[..n]);
+        tail.drain(..tail.len().saturating_sub(8192));
+    }
+    let text = String::from_utf8_lossy(&tail).to_ascii_lowercase();
+    for code in [
+        "enotfound",
+        "eai_again",
+        "econnreset",
+        "econnrefused",
+        "etimedout",
+        "enetunreach",
+        "enospc",
+        "eacces",
+        "enomem",
+        "unauthorized",
+        "forbidden",
+        "out of memory",
+        "certificate has expired",
+    ] {
+        if text.contains(code) {
+            return code;
+        }
+    }
+    "no recognized diagnostic"
 }
 pub fn start() {
     tokio::spawn(async {
@@ -184,9 +219,11 @@ pub fn start() {
             WAKE.notified().await
         }
         let Ok(mode) = fs::read_to_string(MODE) else {
+            eprintln!("Cannot read Sync mode. Sync disabled.");
             return;
         };
         if !matches!(mode.as_str(), "pull-only" | "bidirectional") {
+            eprintln!("Invalid Sync mode. Sync disabled.");
             return;
         }
         WRITES.store(mode == "bidirectional", Ordering::Release);
@@ -195,16 +232,36 @@ pub fn start() {
                 .args(["sync", "--path", "vault", "--continuous"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn();
-            if let Ok(mut child) = child {
-                RUNNING.store(true, Ordering::Release);
-                let _ = child.wait().await;
-                RUNNING.store(false, Ordering::Release);
+            match child {
+                Ok(mut child) => {
+                    let mut diagnostic = tokio::spawn(diagnostic(child.stderr.take().unwrap()));
+                    RUNNING.store(true, Ordering::Release);
+                    let result = child.wait().await;
+                    RUNNING.store(false, Ordering::Release);
+                    let reason = match timeout(Duration::from_secs(1), &mut diagnostic).await {
+                        Ok(Ok(reason)) => reason,
+                        _ => {
+                            diagnostic.abort();
+                            "diagnostic unavailable"
+                        }
+                    };
+                    match result {
+                        Ok(status) => eprintln!(
+                            "Sync stopped ({status}, {reason}). Retrying in {RETRY_SECONDS} seconds."
+                        ),
+                        Err(err) => eprintln!(
+                            "Sync wait failed ({err}). Retrying in {RETRY_SECONDS} seconds."
+                        ),
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Sync start failed ({err}). Retrying in {RETRY_SECONDS} seconds.")
+                }
             }
-            eprintln!("Sync stopped. Retrying in 30 seconds.");
-            sleep(Duration::from_secs(30)).await;
+            sleep(Duration::from_secs(RETRY_SECONDS)).await;
         }
     });
 }
