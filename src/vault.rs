@@ -438,18 +438,18 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
                 Err(_) => continue,
             };
             let hash = revision(&bytes);
-            let content = String::from_utf8_lossy(&bytes).into_owned();
             seen.insert(rel.clone());
             if let Some((old_hash, _, _)) = existing.get(&rel)
                 && old_hash == &hash
             {
                 db.execute(
-                    "UPDATE notes SET content = ?1, size = ?2, mtime = ?3 WHERE path = ?4",
-                    params![content, size, mtime, rel],
+                    "UPDATE notes SET size = ?1, mtime = ?2 WHERE path = ?3",
+                    params![size, mtime, rel],
                 )
                 .map_err(db_err)?;
                 continue;
             }
+            let content = String::from_utf8_lossy(&bytes).into_owned();
             index_note_row(db, &rel, &content, &hash, size, mtime)?;
         }
 
