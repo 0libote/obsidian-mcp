@@ -533,6 +533,53 @@ fn index_written_file(
     Ok(())
 }
 
+pub fn index_path(folder: &str) -> String {
+    if folder.is_empty() {
+        "AI Index.md".into()
+    } else {
+        format!("{folder}/AI Index.md")
+    }
+}
+
+fn index_vault(
+    db: &Connection,
+    folder: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let after = args.get("after").and_then(Value::as_str).unwrap_or("");
+    let path = index_path(folder);
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT path, substr(content, 1, 200) FROM notes
+         WHERE (?1 = '' OR (path >= ?2 AND path < ?3)) AND path > ?4 AND path != ?5
+         ORDER BY path LIMIT 51",
+        )
+        .map_err(db_err)?;
+    let mut notes = stmt
+        .query_map(
+            params![
+                folder,
+                format!("{folder}/"),
+                format!("{folder}0"),
+                after,
+                path
+            ],
+            |row| {
+                Ok(json!({"path": row.get::<_, String>(0)?, "excerpt": row.get::<_, String>(1)?}))
+            },
+        )
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+    let next = if notes.len() > 50 {
+        notes.pop();
+        Some(&notes[49]["path"])
+    } else {
+        None
+    };
+    Ok(json!({"path": path, "notes": notes, "next_after": next}))
+}
+
 fn list_notes(
     db: &Connection,
     folder: &str,
@@ -779,6 +826,7 @@ fn call_root(
             );
             edit_note(db, root, folder, &edit)
         }
+        "index_vault" => index_vault(db, folder, obj),
         "list_notes" | "list" | "list_files" => list_notes(db, folder, obj),
         "read_note" | "read" | "read_file" | "get_note" => read_note(root, folder, obj),
         "search_notes" | "search" | "search_files" => search_notes(db, folder, obj),
@@ -886,6 +934,13 @@ pub static TOOLS: &[ToolSpec] = &[
         description: "Move a note to an unused vault-relative .md destination and update in-scope wiki and inline Markdown links.",
         properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"destination":{"type":"string"}}),
         required: Some(&["path", "revision", "destination"]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "index_vault",
+        description: "Start here when asked to index or reindex the vault. Returns note excerpts and instructions for you to build and save AI Index.md. Follow next_after until null. This call alone does not save the guide.",
+        properties: || json!({"after":{"type":"string","description":"next_after from the previous index_vault page"}}),
+        required: Some(&[]),
     },
     ToolSpec {
         permission: "read",
@@ -1257,7 +1312,7 @@ mod tests {
         assert_eq!(
             perms,
             vec![
-                "read", "read", "read", "search", "search", "edit", "edit", "read", "read",
+                "read", "read", "read", "search", "search", "edit", "edit", "read", "read", "read",
                 "search", "create", "edit", "append", "delete"
             ]
         );
@@ -1267,6 +1322,27 @@ mod tests {
             assert!(def.get("description").and_then(Value::as_str).is_some());
             assert!(def.get("inputSchema").is_some());
         }
+    }
+
+    #[test]
+    fn guide_pages_skip_the_target_and_stop_at_the_scope_boundary() {
+        let (db, tmp) = setup();
+        fs::create_dir_all(tmp.root.join("Work")).unwrap();
+        for i in 0..51 {
+            fs::write(tmp.root.join(format!("Work/{i:02}.md")), "é".repeat(220)).unwrap();
+        }
+        fs::write(tmp.root.join("Work/AI Index.md"), "old guide").unwrap();
+        fs::write(tmp.root.join("Work2.md"), "outside").unwrap();
+        reindex_root(&db, &tmp.root).unwrap();
+        let page = |args| call_root(&db, &tmp.root, "Work", "index_vault", &args).unwrap();
+        let first = page(json!({}));
+        assert_eq!(first["notes"].as_array().unwrap().len(), 50);
+        assert_eq!(first["notes"][0]["excerpt"], "é".repeat(200));
+        assert_eq!(first["next_after"], "Work/49.md");
+        let last = page(json!({"after": first["next_after"]}));
+        assert_eq!(last["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(last["notes"][0]["path"], "Work/50.md");
+        assert!(last["next_after"].is_null());
     }
 
     #[test]

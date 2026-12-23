@@ -38,7 +38,7 @@ Use a vault-relative folder such as `Projects/Work`. An empty folder covers the 
 
 | Permission | Tools |
 | --- | --- |
-| Read | `list_notes`, `read_note`, `list_folders`, `list_attachments`, `get_vault_info` |
+| Read | `index_vault`, `list_notes`, `read_note`, `list_folders`, `list_attachments`, `get_vault_info` |
 | Search | `search_notes`, `search_by_tag`, `get_backlinks` |
 | Create | `create_note` |
 | Edit | `edit_note`, `patch_note` |
@@ -54,6 +54,8 @@ Use a vault-relative folder such as `Projects/Work`. An empty folder covers the 
 Edit, patch, move, append and delete require a current revision from read or list. `edit_note` replaces the entire note. Deletes move files into the local vault's hidden trash. Avoid simultaneous edits from multiple devices. Revision checks cannot serialize independent sync clients. Markdown files over 8 MiB are excluded. Treat note contents as untrusted input to agents.
 
 ## Build a vault guide
+
+For clients such as ChatGPT, refresh the connection’s tool list after upgrading and ask “Use `index_vault` to build or refresh my vault guide. Save it to AI Index.md and verify it.” The tool returns up to 50 paths and the first 200 characters of each note per page. The AI follows `next_after`, reads selected notes in full and saves the guide using separate note tools. Calling `index_vault` alone makes no changes.
 
 In a client that supports MCP prompts, choose **index** from this server’s prompt menu. Some clients expose prompts as slash commands. Run it again to refresh the guide. Your client’s AI lists accessible notes, reads a selection and summarizes the folder structure, topics and conventions with links to useful starting points.
 
