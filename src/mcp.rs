@@ -25,9 +25,10 @@ impl Client {
     }
 }
 impl Grant {
-    fn tools(&self) -> impl Iterator<Item = V> {
-        vault::tools()
-            .into_iter()
+    fn tools(&self) -> impl Iterator<Item = &'static V> {
+        static TOOLS: std::sync::LazyLock<Vec<(&str, V)>> = std::sync::LazyLock::new(vault::tools);
+        TOOLS
+            .iter()
             .filter(|(permission, tool)| {
                 self.permissions.iter().any(|p| p == permission)
                     && (field(tool, "name") != "move_note"
@@ -66,7 +67,7 @@ impl ServerHandler for Client {
             let db = client.app.db.lock().map_err(|_| denied())?;
             let grant = client.grant(&db).ok_or_else(denied)?;
             let name = request.name.as_ref();
-            if !grant.tools().any(|t| field(&t, "name") == name) {
+            if !grant.tools().any(|t| field(t, "name") == name) {
                 return Err(denied());
             }
             let mut result = vault::call(&db, &grant.folder, name, &json!(request.arguments));
