@@ -19,6 +19,27 @@ pub(super) fn folder_filter<'a>(folder: &'a str, args: &'a Args) -> Result<&'a s
     Ok(path)
 }
 
+fn delete_folder(root: &Path, rel: &Path) -> Result<(), String> {
+    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
+    use rustix::io::Errno;
+
+    let failure = |error| match error {
+        Errno::NOENT => "path does not exist".into(),
+        Errno::NOTDIR => "path is not a directory".into(),
+        Errno::NOTEMPTY => "folder is not empty".into(),
+        _ => rev_err(error),
+    };
+    // Pin each parent without following links. REMOVEDIR checks emptiness at removal.
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parent = open(root, flags, Mode::empty()).map_err(failure)?;
+    let mut parts = rel.iter();
+    let leaf = parts.next_back().ok_or("missing folder name")?;
+    for part in parts {
+        parent = openat(&parent, part, flags, Mode::empty()).map_err(failure)?;
+    }
+    unlinkat(parent, leaf, AtFlags::REMOVEDIR).map_err(failure)
+}
+
 pub(super) fn file(root: &Path, folder: &str, name: &str, args: &Args) -> Result<Value, String> {
     let path = arg_str(args, "path")?;
     validate_segments(path, "path")?;
@@ -27,6 +48,13 @@ pub(super) fn file(root: &Path, folder: &str, name: &str, args: &Args) -> Result
     if name == "create_folder" {
         ensure_parent_dirs(root, &rel.join("child"))?;
         return Ok(json!({"path":path,"exists":true}));
+    }
+    if name == "delete_folder" {
+        if path == folder {
+            return Err("cannot remove the granted folder".into());
+        }
+        delete_folder(root, &rel)?;
+        return Ok(json!({"path":path,"deleted":true}));
     }
     if path == folder || path_is_markdown(&rel) {
         return Err("expected a non-Markdown file inside the granted folder".into());

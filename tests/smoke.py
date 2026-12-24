@@ -200,6 +200,15 @@ def simulate_sync(root):
     assert blocked["isError"] and blocked["structuredContent"] == {
         "error": "Writes require bidirectional Obsidian Sync.", "code": "sync_mode", "retryable": False}
     assert not (root / "vault/Work/Blocked.md").exists()
+    empty = root / "vault/Work/Empty"
+    empty.mkdir()
+    remove = {"name": "delete_folder", "arguments": {"path": "Work/Empty"}}
+    deleter = call("/api/grants", {"name": "cleanup", "folder": "Work",
+                                   "permissions": ["delete"]}, opener=web)["key"]
+    assert "delete_folder" not in {t["name"] for t in rpc(deleter, "tools/list", {})["result"]["tools"]}
+    blocked = rpc(deleter, "tools/call", remove)["result"]
+    assert blocked["isError"] and "bidirectional" in blocked["structuredContent"]["error"]
+    assert empty.is_dir()
     credentials = {"email": "test@example.org", "password": "dummy-pass", "mfa": "123456"}
     assert call("/api/login", credentials, opener=web)["vaults"] == ["Notes", "Team"]
     setup = {"vault": "Notes", "password": "vault-secret", "write": True}
@@ -239,6 +248,19 @@ def simulate_sync(root):
     for name in ["create_note", "edit_note", "patch_note", "edit_section", "manage_tasks", "manage_frontmatter"]:
         assert names[name]["return_content"]["type"] == "boolean"
     assert "patch_note" in names and "move_note" not in names
+    assert "delete_folder" not in names and "error" in rpc(editor, "tools/call", remove)
+    assert empty.is_dir()
+    assert set(schemas(deleter)["delete_folder"]) == {"path"}
+    hidden = empty / ".hidden"
+    hidden.touch()
+    blocked = rpc(deleter, "tools/call", remove)["result"]
+    assert blocked["isError"] and blocked["structuredContent"]["code"] == "not_empty"
+    hidden.unlink()
+    removed = rpc(deleter, "tools/call", remove)["result"]
+    assert removed["structuredContent"] == {"path": "Work/Empty", "deleted": True}
+    assert not empty.exists()
+    empty.mkdir()
+
     def tool(name, **args):
         result = rpc(editor, "tools/call", {"name": name, "arguments": args})["result"]
         assert not result.get("isError"), result
@@ -379,6 +401,8 @@ def simulate_sync(root):
             break
         time.sleep(.05)
     assert "Running" not in call("/api/status", opener=web)["sync"]
+    blocked = rpc(deleter, "tools/call", remove)["result"]
+    assert blocked["isError"] and blocked["structuredContent"]["retryable"] and empty.is_dir()
     read = rpc(editor, "tools/call", {"name": "read_note", "arguments": {"path": "Work/Final.md"}})["result"]
     assert read["structuredContent"]["content"] == "new", read
     names = {tool["name"] for tool in rpc(editor, "tools/list", {})["result"]["tools"]}

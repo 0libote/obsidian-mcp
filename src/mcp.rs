@@ -73,6 +73,7 @@ impl std::fmt::Display for Outcome {
 // Vault errors can include caller input. Only fixed labels may reach the audit log.
 fn vault_failure(error: &str) -> &'static str {
     match error {
+        "folder is not empty" => "not_empty",
         "invalid base64 data" => "invalid_base64",
         "note already exists" | "destination already exists" => "already_exists",
         "note does not exist" | "path does not exist" => "not_found",
@@ -92,6 +93,7 @@ fn vault_failure(error: &str) -> &'static str {
         | "path component is not a directory"
         | "path is not a regular file"
         | "target is not a regular file"
+        | "cannot remove the granted folder"
         | "path is not a directory"
         | "not a directory"
         | "path escapes the vault"
