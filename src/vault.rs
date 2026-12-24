@@ -638,15 +638,36 @@ fn create_note(
         Some(_) => return Err("argument `content` must be a string".to_string()),
         None => "",
     };
+    write_note(db, root, path, content, args, true)
+}
+
+fn write_note(
+    db: &Connection,
+    root: &Path,
+    path: &str,
+    content: &str,
+    args: &Args,
+    create: bool,
+) -> Result<batch_write::Applied, String> {
+    let return_content = match args.get("return_content") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("return_content must be boolean".into()),
+    };
     let rel = normalize_rel(path)?;
-    atomic_write(root, &rel, content.as_bytes(), true)?;
+    atomic_write(root, &rel, content.as_bytes(), create)?;
+    let mut result = json!({"path":path, "revision":revision(content.as_bytes())});
+    result[if create { "created" } else { "updated" }] = json!(true);
+    if return_content {
+        if content.len() <= 64 * 1024 {
+            result["content"] = json!(content);
+        } else {
+            result["content_omitted"] = json!(true);
+        }
+    }
     Ok(batch_write::Applied {
+        receipt: result,
         indexed: index_written_file(db, root, path, content),
-        receipt: json!({
-            "path": path,
-            "revision": revision(content.as_bytes()),
-            "created": true,
-        }),
     })
 }
 
@@ -681,16 +702,7 @@ fn replace_note(
     let expected = arg_str(args, "revision")?;
     validate_note_path(path, folder)?;
     let (_full, _current, _rev) = verify_revision(root, path, folder, expected)?;
-    let rel = normalize_rel(path)?;
-    atomic_write(root, &rel, content.as_bytes(), false)?;
-    Ok(batch_write::Applied {
-        indexed: index_written_file(db, root, path, content),
-        receipt: json!({
-            "path": path,
-            "revision": revision(content.as_bytes()),
-            "updated": true,
-        }),
-    })
+    write_note(db, root, path, content, args, false)
 }
 
 fn append_note(
@@ -706,15 +718,9 @@ fn append_note(
     let (_full, current, _rev) = verify_revision(root, path, folder, expected)?;
     let mut next = current;
     next.push_str(addition);
-    let rel = normalize_rel(path)?;
-    atomic_write(root, &rel, next.as_bytes(), false)?;
-    index_written_file(db, root, path, &next)?;
-    Ok(json!({
-        "path": path,
-        "revision": revision(next.as_bytes()),
-        "updated": true,
-        "appended": true,
-    }))
+    let mut result = write_note(db, root, path, &next, args, false)?.finish()?;
+    result["appended"] = json!(true);
+    Ok(result)
 }
 
 fn delete_note(
@@ -1543,6 +1549,45 @@ mod tests {
         assert_eq!(result["results"][1]["indexed"], false);
         assert!(tmp.root.join("B.md").exists());
         assert!(!tmp.root.join("C.md").exists());
+    }
+
+    #[test]
+    fn write_content_is_bounded_and_matches_the_written_revision() {
+        let (db, tmp) = setup();
+        let call = |name, args| call_root(&db, &tmp.root, "Work", name, &args);
+        let path = "Work/A.md";
+        let text = "é".repeat(32 * 1024);
+        let created = call(
+            "create_note",
+            json!({"path":path,"content":text,"return_content":true}),
+        )
+        .unwrap();
+        assert_eq!(created["content"], text);
+        assert_eq!(created["revision"], revision(text.as_bytes()));
+
+        let mut args = json!({"path":path,"revision":created["revision"],"content":"!","return_content":"true"});
+        assert_eq!(
+            call("append_note", args.clone()).unwrap_err(),
+            "return_content must be boolean"
+        );
+        args["return_content"] = json!(true);
+        let appended = call("append_note", args.clone()).unwrap();
+        assert!(appended.get("content").is_none());
+        assert_eq!(appended["content_omitted"], true);
+        assert_eq!(
+            appended["revision"],
+            revision(format!("{text}!").as_bytes())
+        );
+        assert!(
+            call("append_note", args.clone())
+                .unwrap_err()
+                .starts_with("revision mismatch")
+        );
+        args["path"] = json!("Other/A.md");
+        assert_eq!(
+            call("edit_note", args).unwrap_err(),
+            "path is outside the allowed folder scope"
+        );
     }
 
     #[test]

@@ -210,19 +210,39 @@ def simulate_sync(root):
     assert not names.intersection({"get_vault_overview","find_related_notes"})
     assert "error" in rpc(key,"tools/call",{"name":"get_vault_overview"})
     params = {"name": "create_note", "arguments": {"path": "Work/Draft.md", "content": "new"}}
+    def schemas(token):
+        return {t["name"]: t["inputSchema"]["properties"]
+                for t in rpc(token, "tools/list", {})["result"]["tools"]}
+
+    def denied_content(token, request):
+        assert "return_content" not in schemas(token)[request["name"]]
+        forged = dict(request, arguments=dict(request["arguments"], return_content=True))
+        response = rpc(token, "tools/call", forged)
+        assert "error" in response and "result" not in response, response
+
+    denied_content(key, params)
+    assert not (root / "vault/Work/Draft.md").exists()
     result = rpc(key, "tools/call", params)
     assert (root / "vault/Work/Draft.md").read_text() == "new", result
+    assert "content" not in result["result"]["structuredContent"]
     params["arguments"]["path"] = "Forbidden.md"
     rpc(key, "tools/call", params)
     assert not (root / "vault/Forbidden.md").exists()
     grant["permissions"] = ["read", "create", "edit"]
     editor = call("/api/grants", grant, opener=web)["key"]
-    names = {tool["name"] for tool in rpc(editor, "tools/list", {})["result"]["tools"]}
+    names = schemas(editor)
+    for name in ["create_note", "edit_note", "patch_note", "edit_section", "manage_tasks", "manage_frontmatter"]:
+        assert names[name]["return_content"]["type"] == "boolean"
     assert "patch_note" in names and "move_note" not in names
     def tool(name, **args):
         result = rpc(editor, "tools/call", {"name": name, "arguments": args})["result"]
         assert not result.get("isError"), result
-        return result["structuredContent"]
+        data = result["structuredContent"]
+        if args.get("return_content"):
+            written = (root / "vault" / args["path"]).read_bytes()
+            assert data["content"].encode() == written
+            assert data["revision"] == hashlib.sha256(written).hexdigest()
+        return data
 
     def fails(name, **args):
         result = rpc(editor, "tools/call", {"name": name, "arguments": args})["result"]
@@ -256,7 +276,7 @@ def simulate_sync(root):
     assert len(tool("list_files", folder="Work/Files")["files"]) == 2
     path = "Work/Files/Plan.md"
     body = "# Today\n- [ ] draft\n# Later\n[[Draft]] [[Missing]] ![[Doc.pdf]]"
-    note = tool("create_note", path=path, content=body)
+    note = tool("create_note", path=path, content=body, return_content=True)
     assert tool("read_note", path=path, section="Today")["content"] == "- [ ] draft\n"
     assert tool("read_note", path=path, start_line=2, end_line=2)["content"] == "- [ ] draft\n"
     assert len(tool("read_multiple_notes", paths=[path, "Work/Draft.md"])["notes"]) == 2
@@ -265,21 +285,27 @@ def simulate_sync(root):
     assert [link["broken"] for link in links] == [False, True, False], links
     task, = tool("manage_tasks", action="find", folder="Work/Files")["tasks"]
     assert task["line"] == 2 and task["revision"] == note["revision"]
-    done = tool("manage_tasks", action="complete", path=path, line=2, revision=task["revision"])
-    section = tool("edit_section", path=path, section="Today", revision=done["revision"], content="alpha beta")
+    done = tool("manage_tasks", action="complete", path=path, line=2, revision=task["revision"], return_content=True)
+    section = tool("edit_section", path=path, section="Today", revision=done["revision"], content="alpha beta", return_content=True)
     replacements = [{"old_text":"alpha","new_text":"new"}, {"old_text":"missing","new_text":"more"}]
     fails("patch_note", path=path, revision=section["revision"], replacements=replacements)
     assert tool("read_note", path=path)["revision"] == section["revision"]
     replacements[1]["old_text"] = "beta"
-    changed = tool("patch_note", path=path, revision=section["revision"], replacements=replacements)
-    props = tool("manage_frontmatter", path=path, revision=changed["revision"], set={"tags":["team"],"published":True})
+    changed = tool("patch_note", path=path, revision=section["revision"], replacements=replacements, return_content=True)
+    props = tool("manage_frontmatter", path=path, revision=changed["revision"], set={"tags":["team"],"published":True}, return_content=True)
     assert tool("read_note", path=path, section="Today")["content"] == "new more\n"
     assert tool("get_note_history", path=path, revision=note["revision"])["content"] == body
     assert tool("get_note_history", path=path)["versions"][0]["revision"] == changed["revision"]
     assert {c["path"] for c in tool("get_recent_changes", since=info["cursor"])["changes"]} == {path}
     append = call("/api/grants", dict(grant,permissions=["append"]), opener=web)["key"]
     patch = {"name":"patch_note","arguments":{"path":path,"revision":props["revision"],"operation":"append","content":"!"}}
-    assert not rpc(append,"tools/call",patch)["result"].get("isError")
+    denied_content(append, patch)
+    edit_only = call("/api/grants", dict(grant, permissions=["edit"]), opener=web)["key"]
+    denied_content(edit_only, patch)
+    appended = rpc(append,"tools/call",patch)["result"]
+    assert not appended.get("isError") and "content" not in appended["structuredContent"]
+    tool("patch_note", path=path, operation="append", revision=appended["structuredContent"]["revision"],
+         content="!", return_content=True)
     patch["arguments"].update(operation="replace",old_text="new",new_text="old")
     assert "error" in rpc(append,"tools/call",patch)
     assert tool("read_note", path=path)["content"].endswith("!")
@@ -314,6 +340,7 @@ def simulate_sync(root):
     def batch(token, operations):
         return rpc(token, "tools/call", {"name": batch_name, "arguments": {"operations": operations}})
 
+    assert batch(key, [dict(seed[0], return_content=True)])["result"]["isError"]
     seeded = batch(key, seed)["result"]["structuredContent"]["results"]
     operations = [
         {"action": "create", "path": paths[0], "content": "new"},
