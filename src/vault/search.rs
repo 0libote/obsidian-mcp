@@ -206,7 +206,8 @@ pub(super) fn search(
     let lower = query.to_lowercase();
     let terms = query_terms(&lower, related, !exact && !fuzzy);
     let filter_only = !related
-        && !args.contains_key("query")
+        && query.is_empty()
+        && args.get("query").is_none_or(Value::is_string)
         && [
             "folder",
             "tags",
