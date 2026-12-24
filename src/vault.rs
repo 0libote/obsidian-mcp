@@ -3,6 +3,8 @@ mod history;
 mod markdown;
 mod operations;
 mod search;
+pub mod semantic;
+
 type Args = serde_json::Map<String, Value>;
 mod browse;
 mod metadata;
@@ -24,6 +26,11 @@ use walkdir::WalkDir;
 const MAX_NOTE: u64 = 8 * 1024 * 1024;
 const VAULT_DIR: &str = "vault";
 const TRASH_DIR: &str = ".trash";
+
+fn generated(text: &str) -> bool {
+    text.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+        .starts_with("<!-- obsidian-mcp:index -->")
+}
 
 fn db_err(e: impl std::fmt::Display) -> String {
     format!("vault database error: {e}")
@@ -355,6 +362,7 @@ fn init_root(db: &Connection, root: &Path) -> Result<(), String> {
     ensure_root(root)?;
     ensure_trash(root)?;
     init_schema(db)?;
+    semantic::init(db).map_err(db_err)?;
     history::init(db)
 }
 
@@ -376,7 +384,13 @@ fn remove_note_row(db: &Connection, path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
+enum Scan {
+    Incremental,
+    Startup,
+    Rebuild,
+}
+
+fn sync_index(db: &Connection, root: &Path, mode: Scan) -> Result<(), String> {
     ensure_root(root)?;
     let files = scan_markdown_files(root)?;
 
@@ -416,7 +430,7 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
             }
             let size = meta.len() as i64;
             let mtime = mtime_nanos(&meta);
-            if !full
+            if matches!(mode, Scan::Incremental)
                 && let Some((_, old_size, old_mtime)) = existing.get(&rel)
                 && *old_size == size
                 && *old_mtime == mtime
@@ -428,11 +442,18 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
                 Ok(b) => b,
                 Err(_) => continue,
             };
+            let content = String::from_utf8_lossy(&bytes);
+            if generated(&content) {
+                continue;
+            }
             let hash = revision(&bytes);
             seen.insert(rel.clone());
-            if let Some((old_hash, _, _)) = existing.get(&rel)
+            if let Some((old_hash, old_size, old_mtime)) = existing.get(&rel)
                 && old_hash == &hash
             {
+                if size == *old_size && mtime == *old_mtime {
+                    continue;
+                }
                 db.execute(
                     "UPDATE notes SET size = ?1, mtime = ?2 WHERE path = ?3",
                     params![size, mtime, rel],
@@ -440,7 +461,7 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
                 .map_err(db_err)?;
                 continue;
             }
-            let content = String::from_utf8_lossy(&bytes).into_owned();
+
             let stmt = match &mut upsert {
                 Some(stmt) => stmt,
                 None => upsert.insert(db.prepare(UPSERT_NOTE).map_err(db_err)?),
@@ -454,7 +475,7 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
                 remove_note_row(db, old_path)?;
             }
         }
-        if full {
+        if matches!(mode, Scan::Rebuild) {
             db.execute("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')", [])
                 .map_err(db_err)?;
         }
@@ -476,7 +497,7 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
 }
 
 fn reindex_root(db: &Connection, root: &Path) -> Result<(), String> {
-    sync_index(db, root, true)
+    sync_index(db, root, Scan::Rebuild)
 }
 
 pub fn reindex(db: &Connection) -> Result<(), String> {
@@ -529,6 +550,9 @@ fn index_written_file(
     rel_path: &str,
     content: &str,
 ) -> Result<(), String> {
+    if generated(content) {
+        return remove_note_row(db, rel_path);
+    }
     let full = root.join(normalize_rel(rel_path)?);
     let meta = fs::metadata(&full).map_err(rev_err)?;
     let bytes = content.as_bytes();
@@ -544,56 +568,6 @@ fn index_written_file(
     )
     .map_err(db_err)?;
     Ok(())
-}
-
-pub fn index_path(folder: &str) -> String {
-    if folder.is_empty() {
-        "AI Index.md".into()
-    } else {
-        format!("{folder}/AI Index.md")
-    }
-}
-
-fn index_vault(
-    db: &Connection,
-    folder: &str,
-    args: &serde_json::Map<String, Value>,
-) -> Result<Value, String> {
-    let after = args.get("after").and_then(Value::as_str).unwrap_or("");
-    let path = index_path(folder);
-    let mut stmt = db
-        .prepare_cached(
-            "SELECT path, substr(content, 1, 200) FROM notes
-         WHERE (?1 = '' OR (path >= ?2 AND path < ?3)) AND path > ?4 AND path != ?5
-         AND (?6=0 OR EXISTS (SELECT 1 FROM changes c WHERE c.path=notes.path AND c.id>?6)) ORDER BY path LIMIT 51",
-        )
-        .map_err(db_err)?;
-    let mut notes = stmt
-        .query_map(
-            params![
-                folder,
-                format!("{folder}/"),
-                format!("{folder}0"),
-                after,
-                path,
-                history::since(args)?
-            ],
-            |row| {
-                Ok(json!({"path": row.get::<_, String>(0)?, "excerpt": row.get::<_, String>(1)?}))
-            },
-        )
-        .map_err(db_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(db_err)?;
-    let next = if notes.len() > 50 {
-        notes.pop();
-        Some(&notes[49]["path"])
-    } else {
-        None
-    };
-    Ok(
-        json!({"path": path, "notes": notes, "next_after": next,"cursor":history::cursor(db,folder)?}),
-    )
 }
 
 fn list_notes(
@@ -638,15 +612,6 @@ fn read_note(
         "size": meta.len(),
         "mtime": mtime_nanos(&meta),
     }))
-}
-
-fn build_fts_query(query: &str) -> String {
-    let tokens: Vec<String> = query
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\""))
-        .collect();
-    tokens.join(" AND ")
 }
 
 fn create_note(
@@ -774,6 +739,7 @@ fn call_root(
         "list_folders" | "list_attachments" | "get_vault_info" => {
             let mut result = browse::browse(root, folder, name, obj)?;
             if name == "get_vault_info" {
+                result["semantic_status"] = json!(semantic::status(db, folder));
                 result["last_index_scan"] = json!(
                     db.query_row("SELECT max(reconciled) FROM index_status", [], |r| r
                         .get::<_, Option<i64>>(0))
@@ -802,10 +768,11 @@ fn call_root(
         "patch_note" | "edit_section" | "manage_tasks" | "manage_frontmatter" => {
             operations::modify(db, root, folder, name, obj)
         }
-        "index_vault" => index_vault(db, folder, obj),
+        "get_vault_overview" => search::overview(db, folder, obj),
+        "find_related_notes" => search::search(db, folder, obj, true),
         "list_notes" | "list" => list_notes(db, folder, obj),
         "read_note" | "read" | "read_file" | "get_note" => read_note(root, folder, obj),
-        "search_notes" | "search" | "search_files" => search::search(db, folder, obj),
+        "search_notes" | "search" | "search_files" => search::search(db, folder, obj, false),
         "create_note" | "create" | "create_file" | "write_note" => {
             create_note(db, root, folder, obj)
         }
@@ -1001,10 +968,17 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         permission: "read",
-        name: "index_vault",
-        description: "Build or refresh AI Index.md from excerpts. Pass since with a previous cursor for changes only. Keep the first page cursor for the next run.",
-        properties: || json!({"after":{"type":"string"},"since":{"type":"integer","minimum":0}}),
+        name: "get_vault_overview",
+        description: "Scoped folder and note counts, starting points and recent changes.",
+        properties: || json!({"folder":{"type":"string"}}),
         required: Some(&[]),
+    },
+    ToolSpec {
+        permission: "search",
+        name: "find_related_notes",
+        description: "Find other notes with similar content, even without links. Supply a vault-relative note path.",
+        properties: || json!({"path":{"type":"string"},"folder":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100},"exclude_folders":{"type":"array","items":{"type":"string"}}}),
+        required: Some(&["path"]),
     },
     ToolSpec {
         permission: "read",
@@ -1023,8 +997,8 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "search",
         name: "search_notes",
-        description: "Search text or filter notes. All tags and properties must match. Modified range is [after,before) in Unix nanoseconds. Fuzzy allows one edit per word.",
-        properties: || json!({"query":{"type":"string"},"folder":{"type":"string"},"exclude_folders":{"type":"array","items":{"type":"string"}},"tags":{"type":"array","items":{"type":"string"}},"tag":{"type":"string"},"properties":{"type":"object"},"modified_after":{"type":"integer","minimum":0},"modified_before":{"type":"integer","minimum":0},"fuzzy":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100}}),
+        description: "Search titles, text and meaning or filter notes. Use exact for literal codes. All tags and properties must match. Modified range is [after,before) in Unix nanoseconds. Fuzzy allows one edit per word.",
+        properties: || json!({"query":{"type":"string"},"folder":{"type":"string"},"exclude_folders":{"type":"array","items":{"type":"string"}},"tags":{"type":"array","items":{"type":"string"}},"tag":{"type":"string"},"properties":{"type":"object"},"modified_after":{"type":"integer","minimum":0},"modified_before":{"type":"integer","minimum":0},"exact":{"type":"boolean"},"fuzzy":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100}}),
         required: Some(&[]),
     },
     ToolSpec {
@@ -1125,7 +1099,10 @@ pub fn watch(db: Arc<Mutex<Connection>>) {
     })
     .unwrap();
     watcher.watch(&root, RecursiveMode::Recursive).unwrap();
-    sync_index(&db.lock().unwrap(), &root, false).unwrap();
+    sync_index(&db.lock().unwrap(), &root, Scan::Startup).unwrap();
+    if let Some(path) = db.lock().unwrap().path() {
+        semantic::start(path.into())
+    }
     std::thread::spawn(move || {
         let _watcher = watcher;
         loop {
@@ -1158,7 +1135,7 @@ pub fn watch(db: Arc<Mutex<Connection>>) {
             }
             let Ok(db) = db.lock() else { break };
             if reconcile {
-                if sync_index(&db, &root, false).is_err() {
+                if sync_index(&db, &root, Scan::Incremental).is_err() {
                     eprintln!("Index reconciliation failed")
                 }
                 continue;
@@ -1367,27 +1344,6 @@ mod tests {
     }
 
     #[test]
-    fn guide_pages_skip_the_target_and_stop_at_the_scope_boundary() {
-        let (db, tmp) = setup();
-        fs::create_dir_all(tmp.root.join("Work")).unwrap();
-        for i in 0..51 {
-            fs::write(tmp.root.join(format!("Work/{i:02}.md")), "é".repeat(220)).unwrap();
-        }
-        fs::write(tmp.root.join("Work/AI Index.md"), "old guide").unwrap();
-        fs::write(tmp.root.join("Work2.md"), "outside").unwrap();
-        reindex_root(&db, &tmp.root).unwrap();
-        let page = |args| call_root(&db, &tmp.root, "Work", "index_vault", &args).unwrap();
-        let first = page(json!({}));
-        assert_eq!(first["notes"].as_array().unwrap().len(), 50);
-        assert_eq!(first["notes"][0]["excerpt"], "é".repeat(200));
-        assert_eq!(first["next_after"], "Work/49.md");
-        let last = page(json!({"after": first["next_after"]}));
-        assert_eq!(last["notes"].as_array().unwrap().len(), 1);
-        assert_eq!(last["notes"][0]["path"], "Work/50.md");
-        assert!(last["next_after"].is_null());
-    }
-
-    #[test]
     fn reindex_search_scope_and_safety() {
         let (conn, tmp) = setup();
         fs::create_dir_all(tmp.root.join("Project/Sub")).unwrap();
@@ -1574,6 +1530,44 @@ mod tests {
     }
 
     #[test]
+    fn writes_invalidate_vectors_and_marked_notes_leave_the_index() {
+        let (db, tmp) = setup();
+        let path = "Work/Handbook.md";
+        let call = |name, args| call_root(&db, &tmp.root, "Work", name, &args).unwrap();
+        let created = call("create_note", json!({"path":path,"content":"original"}));
+        db.execute("UPDATE minilm_v1 SET vector=zeroblob(1536)", [])
+            .unwrap();
+        sync_index(&db, &tmp.root, Scan::Startup).unwrap();
+        let pending = || {
+            db.query_row(
+                "SELECT vector IS NULL FROM minilm_v1 WHERE path=?",
+                [path],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(!pending());
+        let changed = call(
+            "edit_note",
+            json!({"path":path,"revision":created["revision"],"content":"changed"}),
+        );
+        assert!(pending());
+        let marked = "\u{feff}  <!-- obsidian-mcp:index -->\nchanged";
+        call(
+            "edit_note",
+            json!({"path":path,"revision":changed["revision"],"content":marked}),
+        );
+        assert_eq!(count(&db), 0);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM minilm_v1", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(call("search_notes", json!({"query":"changed"}))["count"], 0);
+        assert_eq!(fs::read_to_string(tmp.root.join(path)).unwrap(), marked);
+    }
+
+    #[test]
     fn incremental_sync_handles_changes_and_deletions() {
         let (conn, tmp) = setup();
         fs::write(tmp.root.join("A.md"), "first").unwrap();
@@ -1582,7 +1576,7 @@ mod tests {
 
         fs::write(tmp.root.join("A.md"), "second version").unwrap();
         fs::write(tmp.root.join("B.md"), "new note").unwrap();
-        sync_index(&conn, &tmp.root, false).unwrap();
+        sync_index(&conn, &tmp.root, Scan::Incremental).unwrap();
         assert_eq!(count(&conn), 2);
 
         let read = call_root(&conn, &tmp.root, "", "read_note", &json!({"path": "A.md"})).unwrap();
@@ -1691,7 +1685,7 @@ mod tests {
         let path = "Work/Log.md";
         let call = |name, args: Value| call_root(&db, &tmp.root, "Work", name, &args).unwrap();
         let mut note = call("create_note", json!({"path":path,"content":"0"}));
-        let cursor = call("index_vault", json!({}))["cursor"].clone();
+        let cursor = call("get_vault_info", json!({}))["cursor"].clone();
         fs::write(tmp.root.join("Else.md"), "outside").unwrap();
         reindex_root(&db, &tmp.root).unwrap();
         assert_eq!(

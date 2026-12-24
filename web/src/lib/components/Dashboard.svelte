@@ -90,6 +90,8 @@
         </div>
         <div class="row"><dt>Obsidian Sync</dt><dd>{status.sync}</dd></div>
         <div class="row">
+          <dt>Semantic search</dt>
+          <dd>{status.semantic === 'lexical' ? 'Unavailable · keyword search only' : status.semantic}</dd>
           <dt>Notes indexed</dt>
           <dd>{status.notes.toLocaleString()}<button disabled={!!busy} onclick={() => run('index', reindexVault)}>{busy === 'index' ? 'Reindexing…' : 'Reindex'}</button></dd>
         </div>

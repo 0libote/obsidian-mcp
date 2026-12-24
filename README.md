@@ -1,6 +1,6 @@
 # <img src="web/public/favicon.svg" width="30" alt=""> Obsidian MCP
 
-A single-container MCP server for one Obsidian Sync vault. Rust serves the dashboard and MCP endpoint. Obsidian Headless maintains a local Markdown copy. SQLite FTS5 indexes changes so ordinary tool calls work against local storage.
+A single-container MCP server for one Obsidian Sync vault. Rust serves the dashboard and MCP endpoint. Obsidian Headless maintains a local Markdown copy. SQLite FTS5 and a local MiniLM model index notes automatically. Search and embedding run on the server.
 
 ## Start
 
@@ -40,8 +40,8 @@ Use a vault-relative folder such as `Projects/Work`. An empty folder covers the 
 
 | Permission | Tools and actions |
 | --- | --- |
-| Read | `get_vault_info`, `list_files`, `read_note`, `read_multiple_notes`, `read_attachment`, `get_outgoing_links`, `get_recent_changes`, `get_note_history`, `index_vault`, `manage_tasks` find, `manage_bases` read |
-| Search | `search_notes`, `get_backlinks` |
+| Read | `get_vault_info`, `list_files`, `read_note`, `read_multiple_notes`, `read_attachment`, `get_outgoing_links`, `get_recent_changes`, `get_note_history`, `get_vault_overview`, `manage_tasks` find, `manage_bases` read |
+| Search | `search_notes`, `find_related_notes`, `get_backlinks` |
 | Create | `create_note`, `create_folder`, `upload_attachment`, `manage_bases` create |
 | Edit | `edit_note`, `patch_note`, `edit_section`, `manage_frontmatter`, `manage_tasks` add/complete/update, `manage_bases` update |
 | Append | `patch_note` with `operation: "append"` only |
@@ -52,10 +52,13 @@ Refresh your client's tool list after upgrading. Existing clients can still call
 
 ### Browse and search
 
+- `get_vault_overview` returns the indexed Markdown count, up to 40 folder paths with recursive counts, eight starting notes and eight recent changes within the grant or a narrower `folder`. Starting notes favor guide and overview titles, then larger current notes. Empty folders and attachments remain available through `list_files`.
 - `get_vault_info` reports scoped counts, granted permissions, available tools, sync settings, a change cursor and the last completed index scan in Unix seconds. The watcher also processes individual changes between scans.
 - `list_files` takes a vault-relative `folder`, `kind` (note, folder, attachment, base or all), `recursive` (default true) and `sort` (path or newest mtime). Pass the last path as `after` to continue. Indexed notes include a revision when file metadata matches. The legacy `list_notes` also accepts folder and sort.
 - `read_note` accepts a unique `section` title and optional `include_heading`, or inclusive one-based `start_line` and `end_line`. The revision covers the full file. `read_multiple_notes` accepts up to 50 `paths` with the same selectors and an 8 MiB combined content limit.
-- `search_notes` combines an optional full-text `query` with `folder`, `exclude_folders`, `tag` or `tags`, exact YAML `properties`, and modification times from `modified_after` inclusive to `modified_before` exclusive in Unix nanoseconds. All requested tags must match, ignoring case and a leading #. Use `fuzzy: true` for one insertion, deletion or substitution per word. Fuzzy and metadata filters can scan the scoped notes.
+- `search_notes` combines an optional natural-language `query` with `folder`, `exclude_folders`, `tag` or `tags`, exact YAML `properties`, and modification times from `modified_after` inclusive to `modified_before` exclusive in Unix nanoseconds. All requested tags must match, ignoring case and a leading #. Use `fuzzy: true` for one insertion, deletion or substitution per word. Fuzzy and metadata filters can scan the scoped notes.
+- Results are ordered by descending score. Title prefixes, literal matches and word coverage supplement cosine similarity. Dated, daily, EOD and archive paths get less weight for general questions. Include a year, “daily” or “archive” for historical results, or set `folder` to restrict the search. Use `exact: true` for a case-insensitive literal phrase with word boundaries. Single tokens containing digits such as `ZX-912` use literal matching by default. Exact and fuzzy searches work without embeddings.
+- `find_related_notes` takes a source `path` and ranks other accessible notes by content similarity and shared words. Links are optional. Narrow the results with `folder`, `exclude_folders` or `limit`. Both search tools return at most 100 matches (default 20).
 - `get_backlinks` finds notes linking to a Markdown path. `get_outgoing_links` lists parsed links and embeds, marks ambiguous short names and reports unresolved targets within scope. It does not check remote URLs or heading anchors.
 
 ### Edit and recover
@@ -75,17 +78,15 @@ Supply the current `revision` for edits, moves and deletes. Markdown notes and B
 
 Use `manage_bases` with `action` read, create or update for a `.base` path. Writes accept YAML `content` with a mapping at the root. The server does not execute formulas or validate Obsidian view semantics.
 
-## Build a vault guide
+## Local search and migration
 
-For clients such as ChatGPT, refresh the connection’s tool list after upgrading and ask “Use `index_vault` to build or refresh my vault guide. Save it to AI Index.md and verify it.” The tool returns up to 50 paths and the first 200 characters of each note per page. The AI follows `next_after`, reads selected notes in full and saves the guide using separate note tools. Calling `index_vault` alone makes no changes.
+The Docker build downloads checksum-pinned [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) weights and tokenizer. Runtime inference uses a single CPU worker over local pipes. No note text or queries go to a model provider. As before, authorized MCP clients receive tool results and Obsidian Sync exchanges vault files. Protect `state.sqlite` alongside the vault. It holds note text, history and vectors outside the synced directory.
 
-Save the first page's `cursor` after a successful refresh. On the next run, pass it as `since` on every page to skip unchanged notes. Check `get_recent_changes` from the same cursor for deleted paths. Omit `since` for a full inventory.
+At startup the server checks file hashes and reuses unchanged vectors. The filesystem watcher and MCP writes update the text index and invalidate affected vectors. Background embedding resumes from SQLite after restarts. Each note uses its title and up to 12,000 body characters, capped at eight 254-token chunks averaged into one normalized vector. Full-text search covers the whole indexed note. Scoped similarity scans are linear in note count.
 
-In a client that supports MCP prompts, choose **index** from this server’s prompt menu. Some clients expose prompts as slash commands. Run it again to refresh the guide. Your client’s AI lists accessible notes, reads a selection and summarizes the folder structure, topics and conventions with links to useful starting points.
+The dashboard and `semantic_status` in vault info, overview and search show `indexing` during backfill, `ready` when caught up, or `lexical` while the model is starting or unavailable. Queries also fall back to lexical results if inference exceeds 750 ms. Related notes use word overlap during fallback. Check the model files and Python environment, then restart the server to retry a failed worker. Dashboard **Reindex** checks notes and rebuilds full-text search.
 
-With Read, Create and Edit access and bidirectional sync, the AI can create and refresh `AI Index.md` in the granted folder (for example, `Projects/Work/AI Index.md`). Read alone lets you get the guide in chat. The prompt tells the AI to update only a note starting with `<!-- obsidian-mcp:index -->`, preserve manual additions and use the latest revision. Review proposed writes in your client. The guide is a normal synced note visible to anyone with access to that folder.
-
-The server suggests consulting the guide in future sessions. You can also ask your AI to read it directly. The dashboard’s **Reindex** action only rebuilds local search.
+Refresh the MCP connection after upgrading and remove any scheduled guide-generation requests. The old prompt and tool are retired. No write grant is needed for discovery. Files starting with `<!-- obsidian-mcp:index -->` are excluded from indexing regardless of name. They remain on disk and can still be listed and read. For optional cleanup, back up the vault, verify the marker and review each file for manual additions before trashing it in Obsidian. Deletions can sync to other devices. Keep unmarked notes, even those named `AI Index.md`. Remove the marker to keep a reviewed note searchable.
 
 ## Operations
 
@@ -111,7 +112,21 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
 python3 tests/smoke.py
+python3 -B tests/semantic.py
 (cd web && bun install --frozen-lockfile && bun run check && bun run build)
+```
+
+The semantic test always exercises lexical fallback. To include real inference on a local development build, install the same assets outside the vault and run it again with both environment variables set. The test uses a temporary vault and a simulated client.
+
+```sh
+dir=$(mktemp -d)
+python3 -m venv "$dir/env"
+"$dir/env/bin/pip" install onnxruntime==1.23.2 tokenizers==0.22.1 numpy==2.3.5
+base=https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+curl -fL "$base/onnx/model.onnx" -o "$dir/model.onnx"
+curl -fL "$base/tokenizer.json" -o "$dir/tokenizer.json"
+export OBSIDIAN_PYTHON="$dir/env/bin/python" OBSIDIAN_MODEL_DIR="$dir"
+python3 -B tests/semantic.py
 ```
 
 Independent project. Obsidian and Obsidian Sync are products of their respective owner.

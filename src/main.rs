@@ -142,6 +142,7 @@ fn status(app: &App, db: &Connection) -> rusqlite::Result<V> {
         "origin":app.origin,
         "sync":sync::status(), "configured":sync::configured(),
         "notes":vault::count(db),
+        "semantic":vault::semantic::status(db,""),
         "grants":grants,
         "events":events,
         "usage":mcp::usage(db)?

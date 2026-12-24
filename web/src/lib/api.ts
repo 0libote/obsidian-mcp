@@ -14,6 +14,7 @@ export interface Status {
   origin: string;
   sync: string;
   notes: number;
+  semantic: string;
   grants: Grant[];
   events: string[];
   usage: {
@@ -124,6 +125,7 @@ export async function fetchStatus(): Promise<Status> {
     configured: raw.configured === true,
     origin: typeof raw.origin === 'string' ? raw.origin : '',
     sync: typeof raw.sync === 'string' ? raw.sync : 'unknown',
+    semantic: typeof raw.semantic === 'string' ? raw.semantic : 'unknown',
     notes: typeof raw.notes === 'number' && Number.isFinite(raw.notes) ? raw.notes : 0,
     grants: Array.isArray(raw.grants)
       ? raw.grants
