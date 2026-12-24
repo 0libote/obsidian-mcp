@@ -48,11 +48,48 @@ pub fn status(db: &Connection, folder: &str) -> &'static str {
         [folder],
         |r| r.get::<_, bool>(0),
     );
-    if pending.unwrap_or(true) {
+    status_label(true, pending.unwrap_or(true))
+}
+
+fn status_label(model_ready: bool, pending: bool) -> &'static str {
+    if !model_ready {
+        "lexical"
+    } else if pending {
         "indexing"
     } else {
         "ready"
     }
+}
+
+pub(super) fn diagnostics(db: &Connection, folder: &str) -> Result<(&'static str, Value), String> {
+    // The triggers maintain one cache row per note. Count both indexes in one snapshot.
+    let counts = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?));
+    let (indexed, pending) = if folder.is_empty() {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM notes),
+                    (SELECT count(*) FROM minilm_v2 WHERE vector IS NULL)",
+            [],
+            counts,
+        )
+    } else {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM notes WHERE path>=?1 AND path<?2),
+                    (SELECT count(*) FROM minilm_v2 WHERE vector IS NULL AND path>=?1 AND path<?2)",
+            [format!("{folder}/"), format!("{folder}0")],
+            counts,
+        )
+    }
+    .map_err(|_| "semantic diagnostics unavailable".to_string())?;
+    let model_ready = READY.load(Ordering::Acquire);
+    Ok((
+        status_label(model_ready, pending > 0),
+        json!({
+            "model_ready": model_ready,
+            "indexed_notes": indexed,
+            "embedded_notes": indexed - pending,
+            "pending_notes": pending,
+        }),
+    ))
 }
 
 pub struct PendingQuery(mpsc::Receiver<Vec<u8>>);
