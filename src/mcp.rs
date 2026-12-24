@@ -91,6 +91,7 @@ fn vault_failure(error: &str) -> &'static str {
         | "symlinks are not allowed in the vault" => "invalid_path",
         "invalid patch operation"
         | "expected 1–100 replacements"
+        | "return_content must be boolean"
         | "preview must be boolean"
         | "tool arguments must be a JSON object" => "invalid_arguments",
         _ if error.starts_with("missing or invalid string argument ") => "invalid_arguments",
@@ -170,6 +171,9 @@ impl Grant {
     }
 
     fn permission(&self, tool: &vault::ToolSpec, args: &V) -> Option<&'static str> {
+        if args["return_content"] == true && !self.has("read") {
+            return None;
+        }
         let permission = match tool.name {
             "write_multiple_notes" => {
                 let operations = args["operations"].as_array()?;
@@ -209,6 +213,17 @@ impl Grant {
             let actions = def["inputSchema"]["properties"]["operations"]["items"]["properties"]["action"]["enum"].as_array_mut()?;
             actions.retain(|action| action.as_str().is_some_and(|a| self.has(a)));
             return (!actions.is_empty() && sync::bidirectional()).then_some(def);
+        }
+        if self.has("read")
+            && (matches!(
+                tool.name,
+                "create_note" | "edit_note" | "patch_note" | "edit_section" | "manage_frontmatter"
+            ) || (tool.name == "manage_tasks" && self.has("edit") && sync::bidirectional()))
+        {
+            def["inputSchema"]["properties"]["return_content"] = json!({
+                "type":"boolean",
+                "description":"On write, return the full Markdown for the new revision up to 64 KiB. Larger notes return content_omitted=true."
+            });
         }
         let (field, actions) = match tool.name {
             "manage_tasks" => ("action", &["find", "add", "complete", "update"][..]),
