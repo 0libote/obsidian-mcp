@@ -99,7 +99,7 @@ def exercise(root):
     assert "index_vault" not in names and "prompts" not in result["result"]["capabilities"]
     assert {"read_note", "find_related_notes", "get_vault_overview"} <= names
     overview = rpc(key, "tools/call", {"name":"get_vault_overview"})["result"]["structuredContent"]
-    assert overview["notes"] == 1 and "Private" not in str(overview)
+    assert overview["notes"] == 2 and "Private" not in str(overview)
     timings = call("/api/status", opener=web)["mcpHttp"]
     assert [t["status"] for t in timings] == [401, 200, 200, 200], timings
     for i, sample in enumerate(timings):
@@ -118,7 +118,13 @@ def exercise(root):
     assert "error" in rpc(key,"tools/call",{"name":"manage_bases","arguments":{"action":"update"}})
     assert not names.intersection({"move_note", "patch_note", "delete_note"})
     info = rpc(key, "tools/call", {"name": "get_vault_info"})["result"]["structuredContent"]
-    assert info["notes"] == 1 and set(info["tools"]) == names, info
+    assert info["notes"] == 2 and set(info["tools"]) == names, info
+    listing = rpc(key, "tools/call", {"name": "list_files", "arguments": {"kind": "folder"}})
+    folders = listing["result"]["structuredContent"]["files"]
+    assert [f["path"] for f in folders] == ["Work/Assets", "Work/EmptyOverview", "Work/Team", "Work/Team/Docs"]
+    assert info["folders"] == len(folders)
+    assert overview["folders"] == [{"path": "Work/Team", "notes": 1}, {"path": "Work/Team/Docs", "notes": 1}]
+    assert overview["folders_with_indexed_notes"] == overview["folder_count"] == 2
     for path in ["Private.md", "Work/../Private.md", "Work/link.md", "Work/Note.md"]:
         result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": path}})
         assert "classified" not in str(result), result
@@ -460,7 +466,13 @@ def simulate_sync(root):
 def main(tmp):
     root = Path(tmp)
     work = root / "vault/Work"
-    work.mkdir(parents=True)
+    for folder in ["Assets", "EmptyOverview", "Team/Docs", ".hidden"]:
+        (work / folder).mkdir(parents=True)
+    (work / "Assets/Image.png").write_bytes(b"image")
+    (work / "Team/Docs/Guide.md").write_text("guide")
+    (work / ".hidden/Hidden.md").write_text("hidden")
+    (root / "vault/Private").mkdir()
+    (root / "vault/Private/Secret.md").write_text("private")
     (work / "Note.md").write_text("welcome")
     (root / "vault/Private.md").write_text("classified")
     (work / "link.md").symlink_to("../Private.md")
