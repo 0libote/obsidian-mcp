@@ -304,6 +304,33 @@ def simulate_sync(root):
     assert not (root / "vault/Work/Final.md").exists()
     moved = rpc(mover, "tools/call", move)
     assert (root / "vault/Work/Final.md").read_text() == "new", moved
+    batch_name = "write_multiple_notes"
+    schema = next(t["inputSchema"] for t in rpc(key, "tools/list", {})["result"]["tools"]
+                  if t["name"] == batch_name)
+    assert schema["properties"]["operations"]["items"]["properties"]["action"]["enum"] == ["create"]
+    assert batch_name not in {t["name"] for t in rpc(append, "tools/list", {})["result"]["tools"]}
+    paths = ["Work/Batch" + suffix + ".md" for suffix in "ABC"]
+    seed = [{"action": "create", "path": p, "content": "old"} for p in paths[1:]]
+    def batch(token, operations):
+        return rpc(token, "tools/call", {"name": batch_name, "arguments": {"operations": operations}})
+
+    seeded = batch(key, seed)["result"]["structuredContent"]["results"]
+    operations = [
+        {"action": "create", "path": paths[0], "content": "new"},
+        {"action": "edit", "path": paths[1], "content": "edited", "revision": seeded[0]["revision"]},
+        {"action": "delete", "path": paths[2], "revision": seeded[1]["revision"]},
+    ]
+    assert "error" in batch(editor, operations)
+    assert batch(mover, operations[:2] + [dict(operations[2], revision="stale")])["result"]["isError"]
+    assert not (root / "vault" / paths[0]).exists()
+    assert (root / "vault" / paths[1]).read_text() == "old"
+    applied = batch(mover, operations)["result"]["structuredContent"]["results"]
+    assert [entry["path"] for entry in applied] == paths
+    assert tool("read_note", path=paths[1])["revision"] == applied[1]["revision"]
+    assert (root / "vault" / applied[2]["trashed"]).read_text() == "old"
+    assert not (root / "vault" / paths[2]).exists()
+    for op in operations[1:]:
+        assert tool("get_note_history", path=op["path"], revision=op["revision"])["content"] == "old"
     os.kill(int((root / "sync.pid").read_text()), signal.SIGTERM)
     for _ in range(50):
         if "Running" not in call("/api/status", opener=web)["sync"]:
@@ -314,6 +341,9 @@ def simulate_sync(root):
     assert read["structuredContent"]["content"] == "new", read
     names = {tool["name"] for tool in rpc(editor, "tools/list", {})["result"]["tools"]}
     assert "edit_note" in names, names
+    stopped = batch(key, [{"action": "create", "path": paths[2]}])["result"]
+    assert stopped["isError"] and stopped["structuredContent"]["retryable"]
+    assert not (root / "vault" / paths[2]).exists()
     failed = rpc(editor, "tools/call", {"name": "edit_note", "arguments": {
         "path": "Work/Final.md", "content": "edited",
         "revision": read["structuredContent"]["revision"]}})["result"]

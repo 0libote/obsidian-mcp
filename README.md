@@ -42,10 +42,10 @@ Use a vault-relative folder such as `Projects/Work`. An empty folder covers the 
 | --- | --- |
 | Read | `get_vault_info`, `list_files`, `read_note`, `read_multiple_notes`, `read_attachment`, `get_outgoing_links`, `get_recent_changes`, `get_note_history`, `get_vault_overview`, `manage_tasks` find, `manage_bases` read |
 | Search | `search_notes`, `find_related_notes`, `get_backlinks` |
-| Create | `create_note`, `create_folder`, `upload_attachment`, `manage_bases` create |
-| Edit | `edit_note`, `patch_note`, `edit_section`, `manage_frontmatter`, `manage_tasks` add/complete/update, `manage_bases` update |
+| Create | `write_multiple_notes` create, `create_note`, `create_folder`, `upload_attachment`, `manage_bases` create |
+| Edit | `write_multiple_notes` edit, `edit_note`, `patch_note`, `edit_section`, `manage_frontmatter`, `manage_tasks` add/complete/update, `manage_bases` update |
 | Append | `patch_note` with `operation: "append"` only |
-| Delete | `delete_note` |
+| Delete | `write_multiple_notes` delete, `delete_note` |
 | Read + Create + Edit + Delete | `move_note` including preview |
 
 Refresh your client's tool list after upgrading. Existing clients can still call `list_notes`, `list_folders`, `list_attachments`, `search_by_tag` and `append_note` directly. Discovery advertises the consolidated tools. Review existing grants before upgrading, especially Read access to historical content, deleted notes and attachments.
@@ -65,6 +65,8 @@ Refresh your client's tool list after upgrading. Existing clients can still call
 
 Supply the current `revision` for edits, moves and deletes. Markdown notes and Bases are limited to 8 MiB. Review generated changes before approving them. Treat vault contents as untrusted input.
 
+- `write_multiple_notes` takes an `operations` array of 1–20 distinct Markdown paths. Each item has an `action` and `path`. Use `create` with optional `content`, `edit` with full replacement `content` and current `revision`, or `delete` with current `revision`. Incoming content and existing notes being edited or deleted each have a combined 8 MiB limit.
+- Invalid operations, missing permissions or stale revisions found during validation prevent all writes. After validation, writes run in order and stop at the first failure without rollback. On a runtime error, `failed_index` is zero-based and `results` contains every applied write in order. An entry with `indexed: false` changed on disk but failed to update the local index and history. Check current state before retrying only items after the returned prefix. If the response was lost, reconcile every path before retrying.
 - `edit_note` replaces the whole note. `patch_note` takes one unique literal `old_text` and `new_text`, or up to 100 ordered pairs in `replacements`. Each pair must match once after preceding edits. All replacements succeed before the single write. To append, send `operation: "append"` and `content`.
 - `edit_section` replaces a heading's body including nested sections, retaining the heading. `manage_frontmatter` accepts a `set` object and a `remove` array of keys. YAML formatting and comments can change. The Markdown body is preserved.
 - `manage_tasks` with `action: "find"` accepts `folder`, `path`, `completed`, `offset` and `limit`. Use the returned path, one-based line and revision to complete or update a checkbox. Add takes text and an optional insertion line. Update accepts text and/or completed.

@@ -1,3 +1,4 @@
+mod batch_write;
 mod files;
 mod history;
 mod markdown;
@@ -629,7 +630,7 @@ fn create_note(
     root: &Path,
     folder: &str,
     args: &serde_json::Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<batch_write::Applied, String> {
     let path = arg_str(args, "path")?;
     validate_note_path(path, folder)?;
     let content = match args.get("content") {
@@ -639,12 +640,14 @@ fn create_note(
     };
     let rel = normalize_rel(path)?;
     atomic_write(root, &rel, content.as_bytes(), true)?;
-    index_written_file(db, root, path, content)?;
-    Ok(json!({
-        "path": path,
-        "revision": revision(content.as_bytes()),
-        "created": true,
-    }))
+    Ok(batch_write::Applied {
+        indexed: index_written_file(db, root, path, content),
+        receipt: json!({
+            "path": path,
+            "revision": revision(content.as_bytes()),
+            "created": true,
+        }),
+    })
 }
 
 fn verify_revision(
@@ -663,12 +666,16 @@ fn verify_revision(
     Ok((full, content, rev))
 }
 
-fn edit_note(
+fn edit_note(db: &Connection, root: &Path, folder: &str, args: &Args) -> Result<Value, String> {
+    replace_note(db, root, folder, args)?.finish()
+}
+
+fn replace_note(
     db: &Connection,
     root: &Path,
     folder: &str,
     args: &serde_json::Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<batch_write::Applied, String> {
     let path = arg_str(args, "path")?;
     let content = arg_str(args, "content")?;
     let expected = arg_str(args, "revision")?;
@@ -676,12 +683,14 @@ fn edit_note(
     let (_full, _current, _rev) = verify_revision(root, path, folder, expected)?;
     let rel = normalize_rel(path)?;
     atomic_write(root, &rel, content.as_bytes(), false)?;
-    index_written_file(db, root, path, content)?;
-    Ok(json!({
-        "path": path,
-        "revision": revision(content.as_bytes()),
-        "updated": true,
-    }))
+    Ok(batch_write::Applied {
+        indexed: index_written_file(db, root, path, content),
+        receipt: json!({
+            "path": path,
+            "revision": revision(content.as_bytes()),
+            "updated": true,
+        }),
+    })
 }
 
 fn append_note(
@@ -713,7 +722,7 @@ fn delete_note(
     root: &Path,
     folder: &str,
     args: &serde_json::Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<batch_write::Applied, String> {
     let path = arg_str(args, "path")?;
     let expected = arg_str(args, "revision")?;
     validate_note_path(path, folder)?;
@@ -726,12 +735,14 @@ fn delete_note(
     let trash_name = format!("{}-{}", unique_suffix(), file_name);
     let destination = trash.join(&trash_name);
     fs::rename(&full, &destination).map_err(rev_err)?;
-    remove_note_row(db, path)?;
-    Ok(json!({
-        "path": path,
-        "trashed": format!("{TRASH_DIR}/{trash_name}"),
-        "deleted": true,
-    }))
+    Ok(batch_write::Applied {
+        indexed: remove_note_row(db, path),
+        receipt: json!({
+            "path": path,
+            "trashed": format!("{TRASH_DIR}/{trash_name}"),
+            "deleted": true,
+        }),
+    })
 }
 
 fn call_root(
@@ -769,6 +780,7 @@ fn call_root(
         "get_note_history" => history::history(db, folder, obj),
         "get_recent_changes" => history::recent(db, folder, obj),
         "get_outgoing_links" => metadata::outgoing(root, folder, obj),
+        "write_multiple_notes" => batch_write::run(db, root, folder, obj),
         "read_multiple_notes" => operations::batch(root, folder, obj),
         "manage_tasks" if arg_str(obj, "action")? == "find" => {
             operations::find_tasks(db, folder, obj)
@@ -787,12 +799,12 @@ fn call_root(
             search::search(db, folder, obj, false, query_vector)
         }
         "create_note" | "create" | "create_file" | "write_note" => {
-            create_note(db, root, folder, obj)
+            create_note(db, root, folder, obj)?.finish()
         }
         "edit_note" | "edit" | "update_note" | "write_file" => edit_note(db, root, folder, obj),
         "append_note" | "append" | "append_to_note" => append_note(db, root, folder, obj),
         "delete_note" | "delete" | "remove_note" | "delete_file" => {
-            delete_note(db, root, folder, obj)
+            delete_note(db, root, folder, obj)?.finish()
         }
         other => Err(format!("unknown vault tool `{other}`")),
     }
@@ -1019,6 +1031,13 @@ pub static TOOLS: &[ToolSpec] = &[
         description: "Search titles, text and meaning or filter notes. Use exact for literal codes. All tags and properties must match. Modified range is [after,before) in Unix nanoseconds. Fuzzy allows one edit per word.",
         properties: || json!({"query":{"type":"string"},"folder":{"type":"string"},"exclude_folders":{"type":"array","items":{"type":"string"}},"tags":{"type":"array","items":{"type":"string"}},"tag":{"type":"string"},"properties":{"type":"object"},"modified_after":{"type":"integer","minimum":0},"modified_before":{"type":"integer","minimum":0},"exact":{"type":"boolean"},"fuzzy":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100}}),
         required: Some(&[]),
+    },
+    ToolSpec {
+        permission: "edit",
+        name: "write_multiple_notes",
+        description: "Apply 1–20 distinct Markdown paths in order (8 MiB new and 8 MiB existing content). Create takes optional content, edit requires content and revision, delete requires revision. Validation rejects the whole batch. On runtime error, results lists applied writes, including any with indexed=false. Recheck state before retrying only unapplied items.",
+        properties: batch_write::schema,
+        required: Some(&["operations"]),
     },
     ToolSpec {
         permission: "create",
@@ -1449,6 +1468,81 @@ mod tests {
             .is_err()
         );
         assert!(call_root(&conn, &tmp.root, "/Project", "list_notes", &json!({})).is_err());
+    }
+
+    #[test]
+    fn batch_rejects_invalid_operations_before_writing() {
+        let (db, tmp) = setup();
+        let run = |operations: Value| {
+            call_root(
+                &db,
+                &tmp.root,
+                "Work",
+                "write_multiple_notes",
+                &json!({"operations":operations}),
+            )
+        };
+        let create = json!({"action":"create","path":"Work/A.md","content":"a"});
+        fs::create_dir(tmp.root.join("Work")).unwrap();
+        fs::write(tmp.root.join("Work/B.md"), "b").unwrap();
+        for bad in [
+            Value::Null,
+            create.clone(),
+            json!({"action":"create","path":"Work/A.md/nested.md"}),
+            json!({"action":"create","path":"Work/B.md"}),
+            json!({"action":"create","path":"Other/C.md"}),
+            json!({"action":"create","path":"Work/../C.md"}),
+            json!({"action":"create","path":"Work/C.txt"}),
+            json!({"action":"create","path":"Work/C.md","content":false}),
+            json!({"action":"create","path":"Work/C.md","content":"x".repeat(MAX_NOTE as usize)}),
+            json!({"action":"edit","path":"Work/B.md","revision":revision(b"b")}),
+            json!({"action":"delete","path":"Work/B.md","revision":"old"}),
+            json!({"action":"delete","path":"Work/B.md","revision":revision(b"b"),"content":""}),
+            json!({"action":"append","path":"Work/B.md"}),
+        ] {
+            assert!(run(json!([create, bad])).is_err());
+            assert!(!tmp.root.join("Work/A.md").exists());
+            assert_eq!(fs::read(tmp.root.join("Work/B.md")).unwrap(), b"b");
+        }
+        assert!(run(json!([])).is_err());
+        let mut ops: Vec<_> = (0..21)
+            .map(|i| json!({"action":"create","path":format!("Work/{i}.md")}))
+            .collect();
+        assert!(run(json!(ops)).is_err());
+        ops.pop();
+        assert_eq!(
+            run(json!(ops)).unwrap()["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            20
+        );
+    }
+
+    #[test]
+    fn batch_reports_disk_changes_even_when_indexing_fails() {
+        let (db, tmp) = setup();
+        db.execute_batch(
+            "CREATE TRIGGER fail_index BEFORE INSERT ON notes WHEN new.path='B.md'
+            BEGIN SELECT RAISE(FAIL, 'forced'); END;",
+        )
+        .unwrap();
+        let ops = ["A.md", "B.md", "C.md"].map(|path| json!({"action":"create","path":path}));
+        let result = call_root(
+            &db,
+            &tmp.root,
+            "",
+            "write_multiple_notes",
+            &json!({"operations":ops}),
+        )
+        .unwrap();
+        assert_eq!(result["failed_index"], 1);
+        assert!(result["error"].as_str().unwrap().contains("forced"));
+        assert_eq!(result["results"].as_array().unwrap().len(), 2);
+        assert_eq!(result["results"][0]["indexed"], true);
+        assert_eq!(result["results"][1]["indexed"], false);
+        assert!(tmp.root.join("B.md").exists());
+        assert!(!tmp.root.join("C.md").exists());
     }
 
     #[test]
