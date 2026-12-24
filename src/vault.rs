@@ -1564,17 +1564,24 @@ mod tests {
         let path = "Work/Handbook.md";
         let call = |name, args| call_root(&db, &tmp.root, "Work", name, &args).unwrap();
         let created = call("create_note", json!({"path":path,"content":"original"}));
-        db.execute("UPDATE minilm_v1 SET vector=zeroblob(1536)", [])
+        db.execute("UPDATE minilm_v2 SET vector=zeroblob(1536)", [])
             .unwrap();
-        sync_index(&db, &tmp.root, Scan::Startup).unwrap();
+        db.execute_batch("ALTER TABLE minilm_v2 RENAME TO minilm_v1")
+            .unwrap();
+        semantic::init(&db).unwrap();
         let pending = || {
             db.query_row(
-                "SELECT vector IS NULL FROM minilm_v1 WHERE path=?",
+                "SELECT vector IS NULL FROM minilm_v2 WHERE path=?",
                 [path],
                 |r| r.get::<_, bool>(0),
             )
             .unwrap()
         };
+        assert!(pending());
+        db.execute("UPDATE minilm_v2 SET vector=zeroblob(3072)", [])
+            .unwrap();
+        semantic::init(&db).unwrap();
+        sync_index(&db, &tmp.root, Scan::Startup).unwrap();
         assert!(!pending());
         let changed = call(
             "edit_note",
@@ -1588,7 +1595,7 @@ mod tests {
         );
         assert_eq!(count(&db), 0);
         assert_eq!(
-            db.query_row("SELECT count(*) FROM minilm_v1", [], |r| r.get::<_, i64>(0))
+            db.query_row("SELECT count(*) FROM minilm_v2", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
             0
         );
