@@ -289,11 +289,39 @@ fn markers(content: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
         })
 }
 
+fn block_id(line: &str) -> Option<&str> {
+    let id = line.split_whitespace().next_back()?.strip_prefix('^')?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(id)
+}
+
+fn block_lines(content: &str) -> HashMap<&str, Option<usize>> {
+    let mut lines = HashMap::new();
+    // Count even non-task lines so a duplicate never becomes unique through filtering.
+    if content.contains('^') {
+        for (index, line) in content.lines().enumerate() {
+            if let Some(id) = block_id(line) {
+                lines
+                    .entry(id)
+                    .and_modify(|line| *line = None)
+                    .or_insert(Some(index + 1));
+            }
+        }
+    }
+    lines
+}
+
 pub(super) fn tasks(content: &str) -> Vec<Value> {
+    let ids = block_lines(content);
     markers(content)
         .map(|(line, pos, completed)| {
             let text = content[pos + 3..].lines().next().unwrap_or("").trim();
-            json!({"line":line,"text":text,"completed":completed})
+            let mut task = json!({"line":line,"text":text,"completed":completed});
+            if let Some(id) = block_id(text)
+                && ids.get(id) == Some(&Some(line))
+            {
+                task["block_id"] = json!(id);
+            }
+            task
         })
         .collect()
 }
@@ -313,6 +341,13 @@ fn manage_tasks(content: &str, args: &Args) -> Result<String, String> {
         .map(|v| v.as_bool().ok_or("expected completed boolean"))
         .transpose()?;
     let line = positive(args, "line")?;
+    let id = args
+        .get("block_id")
+        .map(|v| v.as_str().ok_or("expected block_id string"))
+        .transpose()?;
+    if id.is_some() && (line.is_some() || action == "add") {
+        return Err("use block_id only for complete or update without line".into());
+    }
     let mut out = content.to_owned();
     if action == "add" {
         let text = text.ok_or("missing task text")?;
@@ -343,7 +378,14 @@ fn manage_tasks(content: &str, args: &Args) -> Result<String, String> {
         out.insert_str(pos, &format!("{before}- [{mark}] {text}{after}"));
         return Ok(out);
     }
-    let line = line.ok_or("missing task line")?;
+    let line = match id {
+        Some(id) => block_lines(content)
+            .get(id)
+            .copied()
+            .flatten()
+            .ok_or("missing or duplicate block_id")?,
+        None => line.ok_or("missing task line or block_id")?,
+    };
     let (_, pos, current) = markers(content)
         .find(|(n, _, _)| *n == line)
         .ok_or("no task at line")?;
@@ -357,7 +399,15 @@ fn manage_tasks(content: &str, args: &Args) -> Result<String, String> {
         && let Some(text) = text
     {
         let len = content[pos + 3..].lines().next().unwrap_or("").len();
-        out.replace_range(pos + 3..pos + 3 + len, &format!(" {text}"));
+        let mut replacement = format!(" {text}");
+        if let Some(id) = id {
+            match block_id(text) {
+                Some(other) if other != id => return Err("cannot change block_id".into()),
+                Some(_) => (),
+                None => replacement.push_str(&format!(" ^{id}")),
+            }
+        }
+        out.replace_range(pos + 3..pos + 3 + len, &replacement);
     }
     Ok(out)
 }
@@ -643,6 +693,28 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn task_ids_require_a_unique_trailing_token() {
+        let content =
+            "- [ ] one ^A-1\r\n- [ ] two ^dup\r\nparagraph ^dup\r\n- [ ] x^y\r\n- [ ] ^bad_id";
+        let found = tasks(content);
+        assert_eq!(found[0]["block_id"], "A-1");
+        assert!(found[1..].iter().all(|task| task.get("block_id").is_none()));
+        for id in ["dup", "missing", "y", "bad_id", "", "^A-1"] {
+            assert!(
+                manage_tasks(content, &args(json!({"action":"complete","block_id":id}))).is_err()
+            );
+        }
+        let update = |text| {
+            manage_tasks(
+                content,
+                &args(json!({"action":"update","block_id":"A-1","text":text})),
+            )
+        };
+        assert_eq!(update("new ^A-1").unwrap(), content.replace("one", "new"));
+        assert!(update("new ^other").is_err());
     }
 
     #[test]
