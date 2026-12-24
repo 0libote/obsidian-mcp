@@ -782,9 +782,8 @@ fn call_root(
         }
         "get_backlinks" | "search_by_tag" => metadata::search(db, folder, name, obj),
         "move_note" => move_note::move_note(db, root, folder, obj),
-        "read_attachment" | "upload_attachment" | "create_folder" | "manage_bases" => {
-            files::file(root, folder, name, obj)
-        }
+        "read_attachment" | "upload_attachment" | "create_folder" | "delete_folder"
+        | "manage_bases" => files::file(root, folder, name, obj),
         "list_files" => files::list(db, root, folder, obj),
         "get_note_history" => history::history(db, folder, obj),
         "get_recent_changes" => history::recent(db, folder, obj),
@@ -1112,6 +1111,13 @@ pub static TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         permission: "delete",
+        name: "delete_folder",
+        description: "Permanently remove one empty folder below the granted root by vault-relative path. Hidden entries also prevent removal.",
+        properties: || json!({"path":{"type":"string"}}),
+        required: Some(&["path"]),
+    },
+    ToolSpec {
+        permission: "delete",
         name: "delete_note",
         description: "Move a note to the vault trash if its revision matches.",
         properties: || {
@@ -1382,6 +1388,46 @@ mod tests {
             fs::read_to_string(tmp.root.join("A.md")).unwrap(),
             "aaa\n# Title\nupdated"
         );
+    }
+
+    #[test]
+    fn delete_folder_only_removes_empty_descendants() {
+        use std::os::unix::fs::symlink;
+
+        let (db, tmp) = setup();
+        let root = &tmp.root;
+        let remove = |folder: &str, path: &str| {
+            call_root(&db, root, folder, "delete_folder", &json!({"path":path}))
+        };
+        for path in ["Work", "Work2", ".obsidian"] {
+            fs::create_dir(root.join(path)).unwrap();
+        }
+        for path in ["", "/", ".", ".trash", ".obsidian"] {
+            assert!(remove("", path).is_err(), "{path}");
+        }
+        for path in ["Work", "Work/", "Work2", "Work/../Work2", "/Work2"] {
+            assert!(remove("Work", path).is_err(), "{path}");
+        }
+        fs::create_dir_all(root.join("Work/Parent/Child")).unwrap();
+        fs::write(root.join("Work/Parent/Child/.hidden"), "keep").unwrap();
+        fs::write(root.join("Work/file"), "keep").unwrap();
+        symlink("../Work2", root.join("Work/Link")).unwrap();
+        fs::create_dir(root.join("Work2/Empty")).unwrap();
+        for path in [
+            "Work/Parent",
+            "Work/Parent/Child",
+            "Work/file",
+            "Work/Link",
+            "Work/Link/Empty",
+        ] {
+            assert!(remove("Work", path).is_err(), "{path}");
+        }
+        assert!(root.join("Work2/Empty").is_dir());
+        assert!(root.join("Work/Link").is_symlink());
+        assert!(root.join("Work/Parent/Child/.hidden").is_file());
+        remove("", "Work2/Empty").unwrap();
+        assert!(root.join("Work2").is_dir());
+        assert!(!root.join("Work2/Empty").exists());
     }
 
     #[test]

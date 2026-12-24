@@ -14,7 +14,7 @@ export const PERMISSIONS: PermissionMeta[] = [
   { id: 'create', label: 'Create', description: 'Create notes, folders, Bases and attachments', color: '#34d399', icon: 'file-plus' },
   { id: 'edit', label: 'Edit', description: 'Change existing notes and Bases', color: '#a78bfa', icon: 'edit' },
   { id: 'append', label: 'Append', description: 'Add content to the end of notes', color: '#fbbf24', icon: 'list-plus' },
-  { id: 'delete', label: 'Delete', description: 'Move notes to the trash', color: '#fb7185', icon: 'trash' },
+  { id: 'delete', label: 'Delete', description: 'Trash notes and remove empty folders', color: '#fb7185', icon: 'trash' },
 ];
 
 export const PERMISSION_IDS: Permission[] = PERMISSIONS.map((permission) => permission.id);

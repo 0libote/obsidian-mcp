@@ -45,7 +45,7 @@ Use a vault-relative folder such as `Projects/Work`. An empty folder covers the 
 | Create | `write_multiple_notes` create, `create_note`, `create_folder`, `upload_attachment`, `manage_bases` create |
 | Edit | `write_multiple_notes` edit, `edit_note`, `patch_note`, `edit_section`, `manage_frontmatter`, `manage_tasks` add/complete/update, `manage_bases` update |
 | Append | `patch_note` with `operation: "append"` only |
-| Delete | `write_multiple_notes` delete, `delete_note` |
+| Delete | `write_multiple_notes` delete, `delete_note`, `delete_folder` |
 | Read + Create + Edit + Delete | `move_note` including preview |
 
 Refresh your client's tool list after upgrading. Existing clients can still call `list_notes`, `list_folders`, `list_attachments`, `search_by_tag` and `append_note` directly. Discovery advertises the consolidated tools. Review existing grants before upgrading, especially Read access to historical content, deleted notes and attachments.
@@ -55,6 +55,7 @@ Refresh your client's tool list after upgrading. Existing clients can still call
 When a tool returns `isError: true`, use `structuredContent.code` for recovery and `structuredContent.error` for the message. The text block contains the same JSON. Access denials and unknown tools remain JSON-RPC errors.
 
 - `not_found` — check the path.
+- `not_empty` — the folder still contains entries, possibly hidden.
 - `already_exists` — choose an unused destination or read the existing file.
 - `revision_mismatch` — read the latest content and reconcile changes before retrying.
 - `patch_mismatch` — choose text that matches exactly once.
@@ -76,7 +77,7 @@ Other codes include `invalid_arguments`, `invalid_path`, `outside_scope`, `size_
 
 ### Edit and recover
 
-Supply the current `revision` for edits, moves and deletes. Markdown notes and Bases are limited to 8 MiB. Review generated changes before approving them. Treat vault contents as untrusted input.
+Supply the current `revision` for edits, moves and note deletions. Markdown notes and Bases are limited to 8 MiB. Review generated changes before approving them. Treat vault contents as untrusted input.
 
 - `write_multiple_notes` takes an `operations` array of 1–20 distinct Markdown paths. Each item has an `action` and `path`. Use `create` with optional `content`, `edit` with full replacement `content` and current `revision`, or `delete` with current `revision`. Incoming content and existing notes being edited or deleted each have a combined 8 MiB limit.
 - Invalid operations, missing permissions or stale revisions found during validation prevent all writes. After validation, writes run in order and stop at the first failure without rollback. On a runtime error, `failed_index` is zero-based and `results` contains every applied write in order. An entry with `indexed: false` changed on disk but failed to update the local index and history. Check current state before retrying only items after the returned prefix. If the response was lost, reconcile every path before retrying.
@@ -86,11 +87,13 @@ Supply the current `revision` for edits, moves and deletes. Markdown notes and B
 - `manage_tasks` with `action: "find"` accepts `folder`, `path`, `completed`, `offset` and `limit`. Use the returned path, one-based line and revision to complete or update a checkbox. Add takes text and an optional insertion line. Update accepts text and/or completed.
 - `move_note` with `preview: true` lists affected notes without writing. Omit preview to move to an unused Markdown `destination` and update in-scope wikilinks and inline Markdown links. Short names must be unique. Reference-style links and files outside the grant stay unchanged. Avoid concurrent edits. A move can touch multiple files and revision checks cannot serialize independent sync clients.
 - `get_recent_changes` reports indexed Markdown creates, updates and deletions. Start with the cursor from `get_vault_info` or omit `since` for all recorded events. Pass each returned cursor as `since` until `has_more` is false. Moves appear as creation and deletion.
-- `get_note_history` lists the last 20 previous versions per path observed locally since tracking began. Pass a listed `revision` to retrieve its content. Recover with `edit_note` against the **current** revision, or `create_note` after deletion. The local database retains event metadata and version content across restarts. It cannot recover unobserved changes or fetch Obsidian Sync history. Deletes also move files into local hidden trash.
+- `get_note_history` lists the last 20 previous versions per path observed locally since tracking began. Pass a listed `revision` to retrieve its content. Recover with `edit_note` against the **current** revision, or `create_note` after deletion. The local database retains event metadata and version content across restarts. It cannot recover unobserved changes or fetch Obsidian Sync history. Note deletions also move files into local hidden trash.
 
 ### Attachments and Bases
 
-`create_folder` creates missing parents. `upload_attachment` takes a new path and standard base64 `data` up to 8 MiB decoded. `read_attachment` returns base64 data, MIME type, byte size and `next_offset`. Supply that byte offset as `offset` until null. The default chunk is 1 MiB and the maximum is 8 MiB. Complete raster images also use MCP image content. PDFs and other complete files use embedded resources. Rendering and text extraction depend on the client.
+`create_folder` creates missing parents. With Delete permission and running bidirectional Sync, `delete_folder` removes one empty folder by vault-relative `path` without using trash. It never removes the vault or grant root, follows symlinks, or deletes contents. Even hidden entries prevent removal.
+
+`upload_attachment` takes a new path and standard base64 `data` up to 8 MiB decoded. `read_attachment` returns base64 data, MIME type, byte size and `next_offset`. Supply that byte offset as `offset` until null. The default chunk is 1 MiB and the maximum is 8 MiB. Complete raster images also use MCP image content. PDFs and other complete files use embedded resources. Rendering and text extraction depend on the client.
 
 Use `manage_bases` with `action` read, create or update for a `.base` path. Writes accept YAML `content` with a mapping at the root. The server does not execute formulas or validate Obsidian view semantics.
 
