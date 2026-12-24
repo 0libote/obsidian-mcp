@@ -62,20 +62,36 @@ def paths(query, **args):
     return [r["path"] for r in data["results"]]
 
 
+def diagnostics(status, model_ready, indexed, embedded, **args):
+    info = tool("get_vault_info", **args)
+    assert info["semantic_status"] == status, info
+    assert info["semantic"] == dict(model_ready=model_ready, indexed_notes=indexed,
+                                    embedded_notes=embedded, pending_notes=indexed - embedded), info
+
+
 def ready():
     return tool("get_vault_overview")["semantic_status"] == "ready"
 
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
-    # Hold inference until the owner has removed search access.
+    folder = root / "vault/FTL/Done"
+    folder.mkdir(parents=True)
+    (folder / "First.md").write_text("one")
+    (folder.parent / "New.md").write_text("two")
+    # Pause the second embedding and later the query during permission revocation.
     encoder = root / "encoder"
     (root / "model.onnx").touch()
     encoder.write_text("""#!/usr/bin/python3
 import json, sys, time
 from pathlib import Path
 for line in sys.stdin:
-    if json.loads(line) == "probe":
+    text = json.loads(line)
+    if "two" in text:
+        Path("embedding").touch()
+        while not Path("finish").exists():
+            time.sleep(.005)
+    if text == "probe":
         Path("started").touch()
         while not Path("resume").exists():
             time.sleep(.005)
@@ -88,6 +104,12 @@ for line in sys.stdin:
                             "username": "tester", "password": "x"}, opener=web)
         key = call("/api/grants", {"name": "test", "folder": "FTL",
                                    "permissions": ["read", "search"]}, opener=web)["key"]
+        try:
+            wait_for((root / "embedding").exists)
+            diagnostics("ready", True, 1, 1, path="FTL/Done")
+            diagnostics("indexing", True, 2, 1)
+        finally:
+            (root / "finish").touch()
         wait_for(ready)
         grant = call("/api/status", opener=web)["grants"][0]
         with ThreadPoolExecutor() as pool:
@@ -102,6 +124,8 @@ for line in sys.stdin:
             assert pending.result()["error"]["message"] == "Access denied"
             usage = {row["operation"]: row for row in call("/api/status", opener=web)["usage"]}
             assert usage["search_notes"]["denials"] == 1 and usage["search_notes"]["failures"] == 0
+    with server(root, str(root / "missing")):
+        diagnostics("lexical", False, 2, 2)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -129,7 +153,8 @@ with tempfile.TemporaryDirectory() as tmp:
                             "username": "tester", "password": "x"}, opener=web)
         key = call("/api/grants", {"name": "test", "folder": "FTL",
                                    "permissions": ["read", "search"]}, opener=web)["key"]
-        assert tool("get_vault_info")["semantic_status"] == "lexical"
+        diagnostics("lexical", False, 8, 0)
+        diagnostics("lexical", False, 3, 0, path="FTL/Notes")
         assert not paths(phrase) and not paths("legacyonly")
         assert paths("CTC")[0] == pricing
         assert paths("CTC formulas")[0] == pricing

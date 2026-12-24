@@ -767,7 +767,10 @@ fn call_root(
         "list_folders" | "list_attachments" | "get_vault_info" => {
             let mut result = browse::browse(root, folder, name, obj)?;
             if name == "get_vault_info" {
-                result["semantic_status"] = json!(semantic::status(db, folder));
+                let path = arg_str(obj, "path").unwrap_or(folder);
+                let (status, diagnostics) = semantic::diagnostics(db, path)?;
+                result["semantic_status"] = json!(status);
+                result["semantic"] = diagnostics;
                 result["last_index_scan"] = json!(
                     db.query_row("SELECT max(reconciled) FROM index_status", [], |r| r
                         .get::<_, Option<i64>>(0))
@@ -963,7 +966,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "get_vault_info",
-        description: "Count scoped notes, folders and attachments and list available tools.",
+        description: "Count scoped notes, folders and attachments, report semantic index coverage and model readiness, and list available tools.",
         properties: || json!({"path":{"type":"string","description":"Optional folder within scope."}}),
         required: Some(&[]),
     },
