@@ -147,6 +147,84 @@ pub(super) fn frontmatter(content: &str) -> Result<Option<(&str, &str)>, String>
     Err("unterminated YAML frontmatter".into())
 }
 
+fn edit_yaml(
+    yaml: &str,
+    original: &serde_yaml_ng::Mapping,
+    updated: &serde_yaml_ng::Mapping,
+    nl: &str,
+) -> Result<String, String> {
+    use serde_yaml_ng::Mapping;
+
+    const UNSUPPORTED: &str = "cannot safely edit this YAML frontmatter layout";
+    let render = |map: &Mapping| {
+        serde_yaml_ng::to_string(map)
+            .map(|text| text.replace('\n', nl))
+            .map_err(rev_err)
+    };
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut offset = 0;
+    for line in yaml.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        // YAML allows sequence items at the same indentation as their parent key.
+        if line.starts_with([' ', '\t'])
+            || line.trim_end() == "-"
+            || line.starts_with("- ")
+            || line.starts_with("-\t")
+        {
+            ranges.last_mut().ok_or(UNSUPPORTED)?.end = offset;
+        } else {
+            ranges.push(start..offset);
+        }
+    }
+
+    let mut result = String::new();
+    let mut cursor = 0;
+    if original.is_empty()
+        && let [range] = ranges.as_slice()
+        && yaml[range.clone()].trim() == "{}"
+    {
+        result.push_str(&yaml[..range.start]);
+        cursor = range.end;
+        ranges.clear();
+    }
+    if ranges.len() != original.len() {
+        return Err(UNSUPPORTED.into());
+    }
+    for ((key, value), range) in original.iter().zip(ranges) {
+        let next = updated.get(key);
+        if next == Some(value) {
+            continue;
+        }
+        let entry = &yaml[range.clone()];
+        let parsed: Mapping = serde_yaml_ng::from_str(entry).map_err(|_| UNSUPPORTED)?;
+        if entry.starts_with('{') || parsed.len() != 1 || parsed.get(key) != Some(value) {
+            return Err(UNSUPPORTED.into());
+        }
+        result.push_str(&yaml[cursor..range.start]);
+        if let Some(next) = next {
+            result.push_str(&render(&Mapping::from_iter([(key.clone(), next.clone())]))?);
+        }
+        cursor = range.end;
+    }
+    result.push_str(&yaml[cursor..]);
+    let added = updated
+        .iter()
+        .filter(|(key, _)| !original.contains_key(*key))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<Mapping>();
+    if !added.is_empty() || updated.is_empty() {
+        result.push_str(&render(&added)?);
+    }
+    if serde_yaml_ng::from_str::<Mapping>(&result).as_ref().ok() != Some(updated) {
+        return Err(UNSUPPORTED.into());
+    }
+    Ok(result)
+}
+
 fn manage_frontmatter(content: &str, args: &Args) -> Result<String, String> {
     let set = args.get("set").map(args_object).transpose()?;
     let remove = args
@@ -158,16 +236,17 @@ fn manage_frontmatter(content: &str, args: &Args) -> Result<String, String> {
     }
     let header = frontmatter(content)?;
     let (yaml, body) = header.unwrap_or(("", content));
-    let mut map: serde_yaml_ng::Mapping = if yaml.trim().is_empty() {
+    let original: serde_yaml_ng::Mapping = if yaml
+        .lines()
+        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
+    {
         Default::default()
     } else {
         serde_yaml_ng::from_str(yaml).map_err(|_| "expected a YAML mapping")?
     };
+    let mut map = original.clone();
     for key in remove.into_iter().flatten() {
         map.remove(key.as_str().ok_or("expected string key")?);
-    }
-    if header.is_none() && set.is_none() {
-        return Ok(content.to_owned());
     }
     for (key, v) in set.into_iter().flatten() {
         map.insert(
@@ -176,15 +255,20 @@ fn manage_frontmatter(content: &str, args: &Args) -> Result<String, String> {
         );
     }
     let nl = newline(content);
-    let yaml = serde_yaml_ng::to_string(&map)
-        .map_err(rev_err)?
-        .replace('\n', nl);
-    let ending = if header.is_some() && body.is_empty() && !content.ends_with('\n') {
-        ""
-    } else {
-        nl
-    };
-    Ok(format!("---{nl}{yaml}---{ending}{body}"))
+    if map == original {
+        return Ok(content.to_owned());
+    }
+    let edited = edit_yaml(yaml, &original, &map, nl)?;
+    if header.is_none() {
+        return Ok(format!("---{nl}{edited}---{nl}{body}"));
+    }
+    let start = content.find('\n').unwrap() + 1;
+    Ok(format!(
+        "{}{}{}",
+        &content[..start],
+        edited,
+        &content[start + yaml.len()..]
+    ))
 }
 
 fn markers(content: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
@@ -396,6 +480,34 @@ mod tests {
                 &args(json!({"section": "Nope", "content": "x"}))
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn frontmatter_edits_block_sequences_and_preserves_no_ops() {
+        let note =
+            "---\n# Intro\n'project name':  \"Demo\"\n\ntags:\n  - old\n  - older\n\n# End\n---";
+        let edit = |content, change| manage_frontmatter(content, &args(change)).unwrap();
+        assert_eq!(
+            edit(
+                note,
+                json!({"set":{"tags":["old","older"]},"remove":["absent"]})
+            ),
+            note
+        );
+        let changed = edit(note, json!({"set":{"tags":["new"],"count":2}}));
+        assert_eq!(
+            changed,
+            "---\n# Intro\n'project name':  \"Demo\"\n\ntags:\n- new\n\n# End\ncount: 2\n---"
+        );
+        assert_eq!(
+            edit(&changed, json!({"remove":["tags","count"]})),
+            "---\n# Intro\n'project name':  \"Demo\"\n\n\n# End\n---"
+        );
+        let empty = edit("---\n# Keep\na: 1\n---", json!({"remove":["a"]}));
+        assert_eq!(
+            edit(&empty, json!({"set":{"b":2}})),
+            "---\n# Keep\nb: 2\n---"
         );
     }
 
