@@ -512,6 +512,16 @@ fn read_existing(
     rel_path: &str,
     folder: &str,
 ) -> Result<(PathBuf, Vec<u8>, String), String> {
+    let (full, bytes) = read_note_bytes(root, rel_path, folder)?;
+    let rev = revision(&bytes);
+    Ok((full, bytes, rev))
+}
+
+fn read_note_bytes(
+    root: &Path,
+    rel_path: &str,
+    folder: &str,
+) -> Result<(PathBuf, Vec<u8>), String> {
     validate_note_path(rel_path, folder)?;
     let rel = normalize_rel(rel_path)?;
     let full = checked_existing_file(root, &rel)?;
@@ -519,8 +529,7 @@ fn read_existing(
         return Err("Note exceeds 8 MiB".into());
     }
     let bytes = fs::read(&full).map_err(rev_err)?;
-    let rev = revision(&bytes);
-    Ok((full, bytes, rev))
+    Ok((full, bytes))
 }
 
 fn index_written_file(
