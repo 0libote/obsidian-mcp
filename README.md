@@ -21,8 +21,10 @@ Back up your vault first. [Obsidian Headless](https://obsidian.md/help/sync/head
 
 1. Sign in to Obsidian in the dashboard. Include a current MFA code if enabled.
 2. Choose a vault and provide its encryption password if required.
-3. Keep pull-only mode for read-only access. Choose bidirectional sync during setup if clients will need to write. The server disables attachment and configuration sync.
+3. Keep pull-only mode for read-only access. Choose bidirectional sync during setup if clients will need to write. Configuration sync stays disabled.
 4. Check that the note count increases. Running means the sync process is alive. It does not guarantee that every remote change has arrived.
+
+Attachment sync defaults to off. To sync attachments, set `SYNC_ATTACHMENTS=true` in the Compose project's `.env` and run `docker compose up -d --build`. This applies to new and existing connections and enables all [Headless attachment categories](https://obsidian.md/help/sync/headless), including unsupported files. Check available disk space first. With sync off, attachment tools work on local files only. Disabling sync does not revoke access to files already stored locally.
 
 A connected installation is bound to one vault. To change vaults, use a new Compose project and volume so grants and notes never carry over. Obsidian credentials are passed through a local pipe to the official CLI. The CLI persists its own session and sync state.
 
@@ -36,26 +38,48 @@ Use Streamable HTTP at `/mcp` on the same origin as the dashboard.
 
 Use a vault-relative folder such as `Projects/Work`. An empty folder covers the whole vault. Paths supplied to tools are relative to the vault root. Hidden paths and symbolic links are excluded. Search returns snippets so treat search permission as content access.
 
-| Permission | Tools |
+| Permission | Tools and actions |
 | --- | --- |
-| Read | `index_vault`, `list_notes`, `read_note`, `list_folders`, `list_attachments`, `get_vault_info` |
-| Search | `search_notes`, `search_by_tag`, `get_backlinks` |
-| Create | `create_note` |
-| Edit | `edit_note`, `patch_note` |
-| Append | `append_note` |
+| Read | `get_vault_info`, `list_files`, `read_note`, `read_multiple_notes`, `read_attachment`, `get_outgoing_links`, `get_recent_changes`, `get_note_history`, `index_vault`, `manage_tasks` find, `manage_bases` read |
+| Search | `search_notes`, `get_backlinks` |
+| Create | `create_note`, `create_folder`, `upload_attachment`, `manage_bases` create |
+| Edit | `edit_note`, `patch_note`, `edit_section`, `manage_frontmatter`, `manage_tasks` add/complete/update, `manage_bases` update |
+| Append | `patch_note` with `operation: "append"` only |
 | Delete | `delete_note` |
-| Read + Create + Edit + Delete | `move_note` |
+| Read + Create + Edit + Delete | `move_note` including preview |
 
-- `list_folders` returns immediate children. `list_attachments` lists non-Markdown file paths recursively, without file contents. `get_vault_info` counts folders, notes and attachments and reports the tools available to the caller. All three accept an optional folder `path`.
-- `search_by_tag` matches an exact inline tag or YAML `tags` value, ignoring case and an optional leading `#`. `get_backlinks` lists other notes linking to a Markdown `path`. Both use the index. Pass the last returned path as `after` for the next page of either search or folder and attachment listings.
-- `patch_note` replaces one unique literal `old_text` with `new_text`. Include surrounding lines to disambiguate repeated passages.
-- `move_note` takes a source `path` and an unused `.md` destination in `destination`. It updates in-scope wikilinks and inline Markdown links, including relative links in the moved note. Short wikilinks must be unique within scope. Reference-style links, links outside the grant and excluded files are left alone. Moving scans the granted folder and can change several files. Avoid concurrent edits because the filesystem updates cannot be atomic across files.
+Refresh your client's tool list after upgrading. Existing clients can still call `list_notes`, `list_folders`, `list_attachments`, `search_by_tag` and `append_note` directly. Discovery advertises the consolidated tools. Review existing grants before upgrading, especially Read access to historical content, deleted notes and attachments.
 
-Edit, patch, move, append and delete require a current revision from read or list. `edit_note` replaces the entire note. Deletes move files into the local vault's hidden trash. Avoid simultaneous edits from multiple devices. Revision checks cannot serialize independent sync clients. Markdown files over 8 MiB are excluded. Treat note contents as untrusted input to agents.
+### Browse and search
+
+- `get_vault_info` reports scoped counts, granted permissions, available tools, sync settings, a change cursor and the last completed index scan in Unix seconds. The watcher also processes individual changes between scans.
+- `list_files` takes a vault-relative `folder`, `kind` (note, folder, attachment, base or all), `recursive` (default true) and `sort` (path or newest mtime). Pass the last path as `after` to continue. Indexed notes include a revision when file metadata matches. The legacy `list_notes` also accepts folder and sort.
+- `read_note` accepts a unique `section` title and optional `include_heading`, or inclusive one-based `start_line` and `end_line`. The revision covers the full file. `read_multiple_notes` accepts up to 50 `paths` with the same selectors and an 8 MiB combined content limit.
+- `search_notes` combines an optional full-text `query` with `folder`, `exclude_folders`, `tag` or `tags`, exact YAML `properties`, and modification times from `modified_after` inclusive to `modified_before` exclusive in Unix nanoseconds. All requested tags must match, ignoring case and a leading #. Use `fuzzy: true` for one insertion, deletion or substitution per word. Fuzzy and metadata filters can scan the scoped notes.
+- `get_backlinks` finds notes linking to a Markdown path. `get_outgoing_links` lists parsed links and embeds, marks ambiguous short names and reports unresolved targets within scope. It does not check remote URLs or heading anchors.
+
+### Edit and recover
+
+Supply the current `revision` for edits, moves and deletes. Markdown notes and Bases are limited to 8 MiB. Review generated changes before approving them. Treat vault contents as untrusted input.
+
+- `edit_note` replaces the whole note. `patch_note` takes one unique literal `old_text` and `new_text`, or up to 100 ordered pairs in `replacements`. Each pair must match once after preceding edits. All replacements succeed before the single write. To append, send `operation: "append"` and `content`.
+- `edit_section` replaces a heading's body including nested sections, retaining the heading. `manage_frontmatter` accepts a `set` object and a `remove` array of keys. YAML formatting and comments can change. The Markdown body is preserved.
+- `manage_tasks` with `action: "find"` accepts `folder`, `path`, `completed`, `offset` and `limit`. Use the returned path, one-based line and revision to complete or update a checkbox. Add takes text and an optional insertion line. Update accepts text and/or completed.
+- `move_note` with `preview: true` lists affected notes without writing. Omit preview to move to an unused Markdown `destination` and update in-scope wikilinks and inline Markdown links. Short names must be unique. Reference-style links and files outside the grant stay unchanged. Avoid concurrent edits. A move can touch multiple files and revision checks cannot serialize independent sync clients.
+- `get_recent_changes` reports indexed Markdown creates, updates and deletions. Start with the cursor from `get_vault_info` or omit `since` for all recorded events. Pass each returned cursor as `since` until `has_more` is false. Moves appear as creation and deletion.
+- `get_note_history` lists the last 20 previous versions per path observed locally since tracking began. Pass a listed `revision` to retrieve its content. Recover with `edit_note` against the **current** revision, or `create_note` after deletion. The local database retains event metadata and version content across restarts. It cannot recover unobserved changes or fetch Obsidian Sync history. Deletes also move files into local hidden trash.
+
+### Attachments and Bases
+
+`create_folder` creates missing parents. `upload_attachment` takes a new path and standard base64 `data` up to 8 MiB decoded. `read_attachment` returns base64 data, MIME type, byte size and `next_offset`. Supply that byte offset as `offset` until null. The default chunk is 1 MiB and the maximum is 8 MiB. Complete raster images also use MCP image content. PDFs and other complete files use embedded resources. Rendering and text extraction depend on the client.
+
+Use `manage_bases` with `action` read, create or update for a `.base` path. Writes accept YAML `content` with a mapping at the root. The server does not execute formulas or validate Obsidian view semantics.
 
 ## Build a vault guide
 
 For clients such as ChatGPT, refresh the connection’s tool list after upgrading and ask “Use `index_vault` to build or refresh my vault guide. Save it to AI Index.md and verify it.” The tool returns up to 50 paths and the first 200 characters of each note per page. The AI follows `next_after`, reads selected notes in full and saves the guide using separate note tools. Calling `index_vault` alone makes no changes.
+
+Save the first page's `cursor` after a successful refresh. On the next run, pass it as `since` on every page to skip unchanged notes. Check `get_recent_changes` from the same cursor for deleted paths. Omit `since` for a full inventory.
 
 In a client that supports MCP prompts, choose **index** from this server’s prompt menu. Some clients expose prompts as slash commands. Run it again to refresh the guide. Your client’s AI lists accessible notes, reads a selection and summarizes the folder structure, topics and conventions with links to useful starting points.
 

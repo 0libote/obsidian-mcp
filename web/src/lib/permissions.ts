@@ -9,10 +9,10 @@ export interface PermissionMeta {
 }
 
 export const PERMISSIONS: PermissionMeta[] = [
-  { id: 'read', label: 'Read', description: 'Read notes and their content', color: '#60a5fa', icon: 'file-text' },
+  { id: 'read', label: 'Read', description: 'Read notes, history, Bases and attachments', color: '#60a5fa', icon: 'file-text' },
   { id: 'search', label: 'Search', description: 'Search across accessible notes', color: '#22d3ee', icon: 'search' },
-  { id: 'create', label: 'Create', description: 'Create new notes', color: '#34d399', icon: 'file-plus' },
-  { id: 'edit', label: 'Edit', description: 'Change existing notes', color: '#a78bfa', icon: 'edit' },
+  { id: 'create', label: 'Create', description: 'Create notes, folders, Bases and attachments', color: '#34d399', icon: 'file-plus' },
+  { id: 'edit', label: 'Edit', description: 'Change existing notes and Bases', color: '#a78bfa', icon: 'edit' },
   { id: 'append', label: 'Append', description: 'Add content to the end of notes', color: '#fbbf24', icon: 'list-plus' },
   { id: 'delete', label: 'Delete', description: 'Move notes to the trash', color: '#fb7185', icon: 'trash' },
 ];

@@ -25,7 +25,18 @@ pub(super) fn move_note(
         .count()
         == 1;
     let links = metadata::Links { path, unique };
-    let moved = links.rewrite(path, &content, dest).unwrap_or(content);
+    if root.join(&dest_rel).try_exists().map_err(rev_err)? {
+        return Err("destination already exists".into());
+    }
+    let preview = args
+        .get("preview")
+        .map(|v| v.as_bool().ok_or("preview must be boolean"))
+        .transpose()?
+        .unwrap_or(false);
+    let mut affected = preview.then(Vec::new);
+    let moved = links
+        .rewrite_tracking(path, &content, dest, affected.as_mut())
+        .unwrap_or_else(|| content.clone());
     let mut changes = Vec::new();
     for (_, file) in files {
         if file == full || fs::metadata(&file).map_err(rev_err)?.len() > MAX_NOTE {
@@ -36,9 +47,14 @@ pub(super) fn move_note(
         let Ok(old) = String::from_utf8(bytes) else {
             continue;
         };
-        if let Some(next) = links.rewrite(&rel, &old, dest) {
+        if let Some(next) = links.rewrite_tracking(&rel, &old, dest, affected.as_mut()) {
             changes.push((rel, hash, old, next));
         }
+    }
+    if let Some(links) = affected {
+        return Ok(
+            json!({"preview":true,"links":links,"path":path,"destination":dest,"outgoing_changed":moved!=content,"affected_notes":changes.iter().map(|c|&c.0).collect::<Vec<_>>()}),
+        );
     }
     let tx = db.unchecked_transaction().map_err(db_err)?;
     atomic_write(root, &dest_rel, moved.as_bytes(), true)?;

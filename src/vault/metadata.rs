@@ -23,7 +23,7 @@ fn tag_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
 }
 
-fn has_tag(text: &str, tag: &str) -> bool {
+pub(super) fn has_tag(text: &str, tag: &str) -> bool {
     // Markdown entities can decode to '#', and YAML tags need no hash.
     if !text.contains('#') && !text.contains('&') && !text.contains("---") {
         return false;
@@ -117,6 +117,15 @@ pub(super) struct Links<'a> {
 
 impl Links<'_> {
     pub fn rewrite(&self, source: &str, text: &str, destination: &str) -> Option<String> {
+        self.rewrite_tracking(source, text, destination, None)
+    }
+    pub fn rewrite_tracking(
+        &self,
+        source: &str,
+        text: &str,
+        destination: &str,
+        mut preview: Option<&mut Vec<Value>>,
+    ) -> Option<String> {
         if !text.contains('[') {
             return None;
         }
@@ -215,6 +224,11 @@ impl Links<'_> {
             if at < cursor {
                 continue;
             }
+            if raw != replacement
+                && let Some(changes) = preview.as_deref_mut()
+            {
+                changes.push(json!({"path":source,"from":raw,"to":replacement}));
+            }
             out.push_str(&text[cursor..at]);
             out.push_str(&replacement);
             cursor = at + raw.len();
@@ -298,4 +312,84 @@ pub(super) fn search(
         }
     }
     Ok(json!({"notes":notes,"count":notes.len()}))
+}
+
+pub(super) fn outgoing(root: &Path, folder: &str, args: &Args) -> Result<Value, String> {
+    let path = arg_str(args, "path")?;
+    let (_, bytes, _) = read_existing(root, path, folder)?;
+    let text = String::from_utf8(bytes).map_err(|_| "invalid UTF-8")?;
+    let mut paths = HashSet::new();
+    let mut short = HashMap::<String, Vec<String>>::new();
+    for e in WalkDir::new(root.join(folder))
+        .into_iter()
+        .filter_entry(|e| {
+            !e.file_type().is_symlink()
+                && e.file_name().to_str().is_some_and(|s| !s.starts_with('.'))
+        })
+        .flatten()
+    {
+        if !e.file_type().is_file() {
+            continue;
+        }
+        if let Some(p) = relative_string(root, e.path())
+            && validate_segments(&p, "path").is_ok()
+        {
+            short
+                .entry(p.rsplit('/').next().unwrap().to_owned())
+                .or_default()
+                .push(p.clone());
+            paths.insert(p);
+        }
+    }
+    let mut links = Vec::new();
+    for event in parser(&text) {
+        let (kind, url, embed) = match event {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => (link_type, dest_url, false),
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                ..
+            }) => (link_type, dest_url, true),
+            _ => continue,
+        };
+        let wiki = matches!(kind, LinkType::WikiLink { .. });
+        let raw = url.split('#').next().unwrap().trim();
+        let decoded = percent_decode_str(raw).decode_utf8_lossy();
+        let mut link = json!({"target":url.as_ref(),"embed":embed});
+        if raw.contains(':') || raw.starts_with("//") {
+            link["external"] = json!(true);
+        } else {
+            let resolved = if raw.is_empty() {
+                Some(path.to_string())
+            } else if wiki && !decoded.contains('/') {
+                let candidates = short
+                    .get(decoded.as_ref())
+                    .or_else(|| short.get(&format!("{decoded}.md")));
+                if candidates.is_some_and(|v| v.len() > 1) {
+                    link["ambiguous"] = json!(true)
+                }
+                candidates.filter(|v| v.len() == 1).map(|v| v[0].clone())
+            } else {
+                let p = if decoded.starts_with('/') || (wiki && !decoded.starts_with('.')) {
+                    Some(decoded.trim_start_matches('/').to_owned())
+                } else {
+                    relative(path, &decoded)
+                };
+                p.and_then(|p| {
+                    paths
+                        .get(&p)
+                        .or_else(|| paths.get(&format!("{p}.md")))
+                        .cloned()
+                })
+            };
+            link["broken"] = json!(resolved.is_none() && link["ambiguous"] != true);
+            link["path"] = json!(resolved);
+        }
+        links.push(link);
+    }
+    Ok(json!({"path":path,"links":links}))
 }

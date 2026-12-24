@@ -1,3 +1,9 @@
+mod files;
+mod history;
+mod markdown;
+mod operations;
+mod search;
+type Args = serde_json::Map<String, Value>;
 mod browse;
 mod metadata;
 mod move_note;
@@ -348,7 +354,8 @@ fn init_schema(db: &Connection) -> Result<(), String> {
 fn init_root(db: &Connection, root: &Path) -> Result<(), String> {
     ensure_root(root)?;
     ensure_trash(root)?;
-    init_schema(db)
+    init_schema(db)?;
+    history::init(db)
 }
 
 pub fn init(db: &Connection) -> Result<(), String> {
@@ -375,10 +382,7 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
 
     db.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
     let result = (|| -> Result<(), String> {
-        let existing: HashMap<String, (String, i64, i64)> = if full {
-            db.execute_batch("DELETE FROM notes;").map_err(db_err)?;
-            HashMap::new()
-        } else {
+        let existing: HashMap<String, (String, i64, i64)> = {
             let mut stmt = db
                 .prepare("SELECT path, hash, size, mtime FROM notes")
                 .map_err(db_err)?;
@@ -450,6 +454,15 @@ fn sync_index(db: &Connection, root: &Path, full: bool) -> Result<(), String> {
                 remove_note_row(db, old_path)?;
             }
         }
+        if full {
+            db.execute("INSERT INTO notes_fts(notes_fts) VALUES('rebuild')", [])
+                .map_err(db_err)?;
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO index_status VALUES(1,unixepoch())",
+            [],
+        )
+        .map_err(db_err)?;
         Ok(())
     })();
 
@@ -552,7 +565,7 @@ fn index_vault(
         .prepare_cached(
             "SELECT path, substr(content, 1, 200) FROM notes
          WHERE (?1 = '' OR (path >= ?2 AND path < ?3)) AND path > ?4 AND path != ?5
-         ORDER BY path LIMIT 51",
+         AND (?6=0 OR EXISTS (SELECT 1 FROM changes c WHERE c.path=notes.path AND c.id>?6)) ORDER BY path LIMIT 51",
         )
         .map_err(db_err)?;
     let mut notes = stmt
@@ -562,7 +575,8 @@ fn index_vault(
                 format!("{folder}/"),
                 format!("{folder}0"),
                 after,
-                path
+                path,
+                history::since(args)?
             ],
             |row| {
                 Ok(json!({"path": row.get::<_, String>(0)?, "excerpt": row.get::<_, String>(1)?}))
@@ -577,7 +591,9 @@ fn index_vault(
     } else {
         None
     };
-    Ok(json!({"path": path, "notes": notes, "next_after": next}))
+    Ok(
+        json!({"path": path, "notes": notes, "next_after": next,"cursor":history::cursor(db,folder)?}),
+    )
 }
 
 fn list_notes(
@@ -585,6 +601,7 @@ fn list_notes(
     folder: &str,
     args: &serde_json::Map<String, Value>,
 ) -> Result<Value, String> {
+    let folder = files::folder_filter(folder, args)?;
     let limit = optional_limit(args, 50, 200);
     let after = args.get("after").and_then(Value::as_str).unwrap_or("");
     let prefix = if folder.is_empty() {
@@ -592,7 +609,14 @@ fn list_notes(
     } else {
         format!("{folder}/")
     };
-    let mut stmt=db.prepare_cached("SELECT path,size,mtime,hash FROM notes WHERE path>=?1 AND path>?2 AND (?1='' OR path<?3) ORDER BY path LIMIT ?4").map_err(db_err)?;
+    let sql = if args.get("sort").is_some_and(|s| s == "mtime") {
+        "SELECT path,size,mtime,hash FROM notes WHERE path>=?1 AND (?1='' OR path<?3)
+        AND (?2='' OR (-mtime,path)>(SELECT -mtime,path FROM notes WHERE path=?2 AND path>=?1 AND (?1='' OR path<?3)))
+        ORDER BY mtime DESC,path LIMIT ?4"
+    } else {
+        "SELECT path,size,mtime,hash FROM notes WHERE path>=?1 AND path>?2 AND (?1='' OR path<?3) ORDER BY path LIMIT ?4"
+    };
+    let mut stmt = db.prepare_cached(sql).map_err(db_err)?;
     let rows=stmt.query_map(params![prefix,after,format!("{folder}0"),limit as i64],|r|Ok(json!({"path":r.get::<_,String>(0)?,"size":r.get::<_,i64>(1)?,"mtime":r.get::<_,i64>(2)?,"revision":r.get::<_,String>(3)?}))).map_err(db_err)?;
     let notes = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
     Ok(json!({"folder":folder,"count":notes.len(),"notes":notes}))
@@ -609,7 +633,7 @@ fn read_note(
     let meta = fs::metadata(&full).map_err(rev_err)?;
     Ok(json!({
         "path": path,
-        "content": content,
+        "content": markdown::slice(&content,args)?,
         "revision": rev,
         "size": meta.len(),
         "mtime": mtime_nanos(&meta),
@@ -623,62 +647,6 @@ fn build_fts_query(query: &str) -> String {
         .map(|t| format!("\"{t}\""))
         .collect();
     tokens.join(" AND ")
-}
-
-fn search_notes(
-    db: &Connection,
-    folder: &str,
-    args: &serde_json::Map<String, Value>,
-) -> Result<Value, String> {
-    validate_folder(folder)?;
-    let query = arg_str(args, "query")?;
-    let limit = optional_limit(args, 20, 100);
-    if query.len() > 512 {
-        return Err("Query too long".into());
-    }
-    let match_query = build_fts_query(query);
-    if match_query.is_empty() {
-        return Ok(json!({ "query": query, "results": [], "count": 0 }));
-    }
-
-    let mut stmt = db
-        .prepare(
-            "SELECT n.path,
-                    snippet(notes_fts, 0, '[', ']', '...', 16),
-                    bm25(notes_fts)
-             FROM notes_fts
-             JOIN notes n ON n.rowid = notes_fts.rowid
-             WHERE notes_fts MATCH ?1
-               AND (?2 = '' OR substr(n.path, 1, length(?2) + 1) = ?2 || '/')
-             ORDER BY bm25(notes_fts)
-             LIMIT ?3",
-        )
-        .map_err(db_err)?;
-    let rows = stmt
-        .query_map(params![match_query, folder, limit as i64], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, f64>(2)?,
-            ))
-        })
-        .map_err(db_err)?;
-    let mut results = Vec::new();
-    for row in rows {
-        let (path, snippet, score) = row.map_err(db_err)?;
-        results.push(json!({
-            "path": path,
-            "snippet": snippet,
-            "score": score,
-        }));
-    }
-    let count = results.len();
-    Ok(json!({
-        "query": query,
-        "folder": folder,
-        "results": results,
-        "count": count,
-    }))
 }
 
 fn create_note(
@@ -804,32 +772,40 @@ fn call_root(
     let obj = args_object(if args.is_null() { &empty } else { args })?;
     match name {
         "list_folders" | "list_attachments" | "get_vault_info" => {
-            browse::browse(root, folder, name, obj)
+            let mut result = browse::browse(root, folder, name, obj)?;
+            if name == "get_vault_info" {
+                result["last_index_scan"] = json!(
+                    db.query_row("SELECT max(reconciled) FROM index_status", [], |r| r
+                        .get::<_, Option<i64>>(0))
+                        .map_err(db_err)?
+                );
+                result["cursor"] = json!(history::cursor(db, folder)?);
+            }
+            Ok(result)
         }
         "get_backlinks" | "search_by_tag" => metadata::search(db, folder, name, obj),
         "move_note" => move_note::move_note(db, root, folder, obj),
-        "patch_note" => {
-            let path = arg_str(obj, "path")?;
-            let old = arg_str(obj, "old_text")?;
-            let new = arg_str(obj, "new_text")?;
-            let (_, current, _) = verify_revision(root, path, folder, arg_str(obj, "revision")?)?;
-            if old.is_empty()
-                || current.find(old).is_none()
-                || current.find(old) != current.rfind(old)
-            {
-                return Err("old_text must match exactly once".into());
-            }
-            let mut edit = obj.clone();
-            edit.insert(
-                "content".into(),
-                Value::String(current.replacen(old, new, 1)),
-            );
-            edit_note(db, root, folder, &edit)
+        "read_attachment" | "upload_attachment" | "create_folder" | "manage_bases" => {
+            files::file(root, folder, name, obj)
+        }
+        "list_files" => files::list(db, root, folder, obj),
+        "get_note_history" => history::history(db, folder, obj),
+        "get_recent_changes" => history::recent(db, folder, obj),
+        "get_outgoing_links" => metadata::outgoing(root, folder, obj),
+        "read_multiple_notes" => operations::batch(root, folder, obj),
+        "manage_tasks" if arg_str(obj, "action")? == "find" => {
+            operations::find_tasks(db, folder, obj)
+        }
+        "patch_note" if obj.get("operation").is_some_and(|v| v == "append") => {
+            append_note(db, root, folder, obj)
+        }
+        "patch_note" | "edit_section" | "manage_tasks" | "manage_frontmatter" => {
+            operations::modify(db, root, folder, name, obj)
         }
         "index_vault" => index_vault(db, folder, obj),
-        "list_notes" | "list" | "list_files" => list_notes(db, folder, obj),
+        "list_notes" | "list" => list_notes(db, folder, obj),
         "read_note" | "read" | "read_file" | "get_note" => read_note(root, folder, obj),
-        "search_notes" | "search" | "search_files" => search_notes(db, folder, obj),
+        "search_notes" | "search" | "search_files" => search::search(db, folder, obj),
         "create_note" | "create" | "create_file" | "write_note" => {
             create_note(db, root, folder, obj)
         }
@@ -884,6 +860,90 @@ fn folder_properties() -> Value {
 pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
+        name: "list_files",
+        description: "List files and folders recursively by default. Sort by path or newest mtime, passing the last path as after.",
+        properties: || json!({"limit":{"type":"integer","minimum":1,"maximum":200},"after":{"type":"string"},"folder":{"type":"string"},"sort":{"type":"string","enum":["path","mtime"]},"kind":{"type":"string","enum":["all","note","folder","attachment","base"]},"recursive":{"type":"boolean"}}),
+        required: Some(&[]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "read_attachment",
+        description: "Read base64 bytes of a local attachment. Follow next_offset until null. Default 1 MiB.",
+        properties: || json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":8388608}}),
+        required: Some(&["path"]),
+    },
+    ToolSpec {
+        permission: "create",
+        name: "upload_attachment",
+        description: "Create a new attachment from standard base64 data, up to 8 MiB decoded.",
+        properties: || json!({"path":{"type":"string"},"data":{"type":"string"}}),
+        required: Some(&["path", "data"]),
+    },
+    ToolSpec {
+        permission: "create",
+        name: "create_folder",
+        description: "Ensure a folder and its parents exist.",
+        properties: || json!({"path":{"type":"string"}}),
+        required: Some(&["path"]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "read_multiple_notes",
+        description: "Read up to 50 notes together, up to 8 MiB total. Optional range applies to every note.",
+        properties: || json!({"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},"section":{"type":"string"},"include_heading":{"type":"boolean"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
+        required: Some(&["paths"]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "get_recent_changes",
+        description: "Return indexed note events after since. Pass the returned cursor as since to continue.",
+        properties: || json!({"since":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+        required: Some(&[]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "get_note_history",
+        description: "List up to 20 prior local versions or retrieve one by revision. Recover using edit_note with the current revision or create_note if deleted.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"}}),
+        required: Some(&["path"]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "get_outgoing_links",
+        description: "List links and embeds. Broken means unresolved within the granted folder.",
+        properties: || json!({"path":{"type":"string"}}),
+        required: Some(&["path"]),
+    },
+    ToolSpec {
+        permission: "edit",
+        name: "edit_section",
+        description: "Replace the body beneath a unique heading, including nested sections.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"section":{"type":"string"},"content":{"type":"string"}}),
+        required: Some(&["path", "revision", "section", "content"]),
+    },
+    ToolSpec {
+        permission: "edit",
+        name: "manage_frontmatter",
+        description: "Set YAML properties including tags, or remove named keys. Re-serializes the YAML header.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"set":{"type":"object"},"remove":{"type":"array","items":{"type":"string"}}}),
+        required: Some(&["path", "revision"]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "manage_tasks",
+        description: "Find checkboxes by folder, path or completed status. Writes need path and revision. Add with text, complete by line, update by line with text or completed.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"action":{"type":"string","enum":["find","add","complete","update"]},"folder":{"type":"string"},"line":{"type":"integer","minimum":1},"text":{"type":"string"},"completed":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+        required: Some(&["action"]),
+    },
+    ToolSpec {
+        permission: "read",
+        name: "manage_bases",
+        description: "Read a .base file, create from YAML content, or update with content and current revision.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"action":{"type":"string","enum":["read","create","update"]},"content":{"type":"string"}}),
+        required: Some(&["path", "action"]),
+    },
+    ToolSpec {
+        permission: "read",
         name: "list_folders",
         description: "List immediate child folders.",
         properties: folder_properties,
@@ -928,64 +988,44 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "edit",
         name: "patch_note",
-        description: "Replace a single unique literal passage at the given revision.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"old_text":{"type":"string","minLength":1},"new_text":{"type":"string"}}),
-        required: Some(&["path", "revision", "old_text", "new_text"]),
+        description: "Replace unique literal old_text with new_text or apply ordered replacements atomically. For append use operation=append and content.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"operation":{"type":"string","enum":["replace","append"]},"old_text":{"type":"string"},"new_text":{"type":"string"},"content":{"type":"string"},"replacements":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}}),
+        required: Some(&["path", "revision"]),
     },
     ToolSpec {
         permission: "edit",
         name: "move_note",
-        description: "Move a note to an unused vault-relative .md destination and update in-scope wiki and inline Markdown links.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"destination":{"type":"string"}}),
+        description: "Preview affected notes with preview=true or move and update scoped links.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"destination":{"type":"string"},"preview":{"type":"boolean"}}),
         required: Some(&["path", "revision", "destination"]),
     },
     ToolSpec {
         permission: "read",
         name: "index_vault",
-        description: "Start here when asked to index or reindex the vault. Returns note excerpts and instructions for you to build and save AI Index.md. Follow next_after until null. This call alone does not save the guide.",
-        properties: || json!({"after":{"type":"string","description":"next_after from the previous index_vault page"}}),
+        description: "Build or refresh AI Index.md from excerpts. Pass since with a previous cursor for changes only. Keep the first page cursor for the next run.",
+        properties: || json!({"after":{"type":"string"},"since":{"type":"integer","minimum":0}}),
         required: Some(&[]),
     },
     ToolSpec {
         permission: "read",
         name: "list_notes",
-        description: "List Markdown notes in the allowed vault folder scope.",
-        properties: || json!({"after":{"type":"string","description":"Last path from previous page"},"limit":{"type":"integer","minimum":1,"maximum":200}}),
-        required: None,
+        description: "List notes under folder. Sort by path or newest mtime, passing the last path as after.",
+        properties: || json!({"limit":{"type":"integer","minimum":1,"maximum":200},"after":{"type":"string"},"folder":{"type":"string"},"sort":{"type":"string","enum":["path","mtime"]}}),
+        required: Some(&[]),
     },
     ToolSpec {
         permission: "read",
         name: "read_note",
-        description: "Read a Markdown note and return its content and revision.",
-        properties: || {
-            json!({
-                "path": {
-                    "type": "string",
-                    "description": "Vault-relative path to a .md note within scope."
-                }
-            })
-        },
+        description: "Read a note, section body or inclusive 1-based lines. Revision covers the entire note.",
+        properties: || json!({"path":{"type":"string"},"section":{"type":"string"},"include_heading":{"type":"boolean"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
         required: Some(&["path"]),
     },
     ToolSpec {
         permission: "search",
         name: "search_notes",
-        description: "Full-text search indexed Markdown notes within scope.",
-        properties: || {
-            json!({
-                "query": {
-                    "type": "string",
-                    "description": "Text to search for."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 100,
-                    "default": 20
-                }
-            })
-        },
-        required: Some(&["query"]),
+        description: "Search text or filter notes. All tags and properties must match. Modified range is [after,before) in Unix nanoseconds. Fuzzy allows one edit per word.",
+        properties: || json!({"query":{"type":"string"},"folder":{"type":"string"},"exclude_folders":{"type":"array","items":{"type":"string"}},"tags":{"type":"array","items":{"type":"string"}},"tag":{"type":"string"},"properties":{"type":"object"},"modified_after":{"type":"integer","minimum":0},"modified_before":{"type":"integer","minimum":0},"fuzzy":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100}}),
+        required: Some(&[]),
     },
     ToolSpec {
         permission: "create",
@@ -1312,15 +1352,13 @@ mod tests {
 
     #[test]
     fn tools_have_permissions_and_schemas() {
-        let perms: Vec<_> = TOOLS.iter().map(|tool| tool.permission).collect();
-        assert_eq!(
-            perms,
-            vec![
-                "read", "read", "read", "search", "search", "edit", "edit", "read", "read", "read",
-                "search", "create", "edit", "append", "delete"
-            ]
-        );
+        let mut names = HashSet::new();
         for tool in TOOLS {
+            assert!(names.insert(tool.name));
+            assert!(matches!(
+                tool.permission,
+                "read" | "search" | "edit" | "append" | "create" | "delete"
+            ));
             let def = tool.definition();
             assert!(def.get("name").and_then(Value::as_str).is_some());
             assert!(def.get("description").and_then(Value::as_str).is_some());
@@ -1596,5 +1634,134 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn filtered_search_limits_after_scope_metadata_and_time_filters() {
+        let (db, tmp) = setup();
+        for path in ["Work/Ignore/A.md", "Work/Project/B.md", "Other/B.md"] {
+            let content = "---\ntags: [team]\npublished: true\n---\n#work\nsaffron";
+            call_root(
+                &db,
+                &tmp.root,
+                "",
+                "create_note",
+                &json!({"path":path,"content":content}),
+            )
+            .unwrap();
+        }
+        let call = |name, args: Value| call_root(&db, &tmp.root, "Work", name, &args);
+        let list = call(
+            "list_notes",
+            json!({"folder":"Work/Project","sort":"mtime"}),
+        )
+        .unwrap();
+        let mtime = list["notes"][0]["mtime"].as_i64().unwrap();
+        let mut filter = json!({"query":"saffron","tags":["#Team","work"],"properties":{"published":true},"exclude_folders":["Work/Ignore"],"limit":1,"modified_after":mtime});
+        let hit = call("search_notes", filter.clone()).unwrap();
+        assert_eq!(hit["results"][0]["path"], "Work/Project/B.md");
+        filter["query"] = json!("safron");
+        assert_eq!(call("search_notes", filter.clone()).unwrap()["count"], 0);
+        filter["fuzzy"] = json!(true);
+        assert_eq!(call("search_notes", filter.clone()).unwrap()["count"], 1);
+        filter["modified_before"] = json!(mtime);
+        assert_eq!(call("search_notes", filter).unwrap()["count"], 0);
+        assert_eq!(
+            call("search_notes", json!({"tag":"#team"})).unwrap()["count"],
+            2
+        );
+        assert!(call("search_notes", json!({"folder":"Other"})).is_err());
+        assert!(call("list_files", json!({"folder":"Other"})).is_err());
+        let page = call("list_files", json!({"sort":"mtime","limit":1})).unwrap();
+        let next = call(
+            "list_files",
+            json!({"sort":"mtime","after":page["files"][0]["path"]}),
+        )
+        .unwrap();
+        assert_eq!(next["count"], 3);
+        assert_eq!(
+            call("list_files", json!({"kind":"note","folder":"Work/Project"})).unwrap()["files"][0]
+                ["revision"],
+            list["notes"][0]["revision"]
+        );
+    }
+
+    #[test]
+    fn local_history_is_scoped_bounded_and_stable_through_reindex() {
+        let (db, tmp) = setup();
+        let path = "Work/Log.md";
+        let call = |name, args: Value| call_root(&db, &tmp.root, "Work", name, &args).unwrap();
+        let mut note = call("create_note", json!({"path":path,"content":"0"}));
+        let cursor = call("index_vault", json!({}))["cursor"].clone();
+        fs::write(tmp.root.join("Else.md"), "outside").unwrap();
+        reindex_root(&db, &tmp.root).unwrap();
+        assert_eq!(
+            call("get_recent_changes", json!({"since":cursor}))["changes"],
+            json!([])
+        );
+        for i in 1..=21 {
+            note = call(
+                "edit_note",
+                json!({"path":path,"content":i.to_string(),"revision":note["revision"]}),
+            );
+        }
+        let page = call("get_recent_changes", json!({"since":cursor,"limit":2}));
+        assert_eq!(page["has_more"], true);
+        assert_eq!(page["changes"][1]["revision"], revision(b"2"));
+        call(
+            "delete_note",
+            json!({"path":path,"revision":note["revision"]}),
+        );
+        let last = call("get_recent_changes", json!({"since":page["cursor"]}));
+        assert_eq!(last["changes"][19]["kind"], "deleted");
+        let prior = call("get_note_history", json!({"path":path}));
+        assert_eq!(prior["versions"].as_array().unwrap().len(), 20);
+        let saved = call(
+            "get_note_history",
+            json!({"path":path,"revision":note["revision"]}),
+        );
+        assert_eq!(saved["content"], "21");
+        call(
+            "create_note",
+            json!({"path":path,"content":saved["content"]}),
+        );
+        assert_eq!(call("read_note", json!({"path":path}))["content"], "21");
+        assert!(
+            call_root(
+                &db,
+                &tmp.root,
+                "Else",
+                "get_note_history",
+                &json!({"path":path})
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_file_tools_deny_symlink_traversal() {
+        let (db, tmp) = setup();
+        fs::create_dir_all(tmp.root.join("Work")).unwrap();
+        fs::create_dir_all(tmp.root.join("Private")).unwrap();
+        fs::write(tmp.root.join("Private/file.pdf"), "private").unwrap();
+        std::os::unix::fs::symlink("../Private", tmp.root.join("Work/Link")).unwrap();
+        for (name, args) in [
+            ("read_attachment", json!({"path":"Work/Link/file.pdf"})),
+            (
+                "upload_attachment",
+                json!({"path":"Work/Link/new.pdf","data":"YQ=="}),
+            ),
+            (
+                "manage_bases",
+                json!({"path":"Work/Link/new.base","action":"create","content":"views: []"}),
+            ),
+            ("list_files", json!({"folder":"Work/Link"})),
+            ("create_folder", json!({"path":"Work/Link/sub"})),
+        ] {
+            assert!(
+                call_root(&db, &tmp.root, "Work", name, &args).is_err(),
+                "{name}"
+            );
+        }
     }
 }

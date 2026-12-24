@@ -48,7 +48,7 @@ def check_index_prompt(key, path, writable=False):
     message, = result["result"]["messages"]
     assert message["role"] == "user" and message["content"]["type"] == "text", message
     text = message["content"]["text"]
-    assert json.dumps(path) in text and "read_note" in text and "list_notes" in text, text
+    assert json.dumps(path) in text and "read_note" in text and "list_files" in text, text
     assert ("create_note" in text) == writable and ("edit_note" in text) == writable, text
     if writable:
         assert "revision" in text and "<!-- obsidian-mcp:index -->" in text, text
@@ -110,7 +110,11 @@ def exercise(root):
     tools = rpc(key, "tools/list", {})["result"]["tools"]
     names = {tool["name"] for tool in tools}
     assert "read_note" in names and "index_vault" in names, tools
-    assert {"list_folders", "list_attachments", "get_backlinks", "search_by_tag", "get_vault_info"} <= names
+    assert {"list_files","read_attachment","get_backlinks","get_vault_info","get_note_history","manage_tasks"} <= names
+    assert not names.intersection({"list_notes","list_folders","list_attachments","search_by_tag","append_note"})
+    assert "notes" in rpc(key,"tools/call",{"name":"list_notes"})["result"]["structuredContent"]
+    assert "error" in rpc(key,"tools/call",{"name":"manage_tasks","arguments":{"action":"add"}})
+    assert "error" in rpc(key,"tools/call",{"name":"manage_bases","arguments":{"action":"update"}})
     assert not names.intersection({"move_note", "patch_note", "delete_note"})
     check_index_vault(key, "Work/AI Index.md")
     assert not (root / "vault/Work/AI Index.md").exists()
@@ -251,11 +255,75 @@ def simulate_sync(root):
     assert not (root / "vault/Work/AI Index.md").exists()
     names = {tool["name"] for tool in rpc(editor, "tools/list", {})["result"]["tools"]}
     assert "patch_note" in names and "move_note" not in names
+    def tool(name, **args):
+        result = rpc(editor, "tools/call", {"name": name, "arguments": args})["result"]
+        assert not result.get("isError"), result
+        return result["structuredContent"]
+
+    def fails(name, **args):
+        result = rpc(editor, "tools/call", {"name": name, "arguments": args})["result"]
+        assert result["isError"], result
+
+    info = tool("get_vault_info")
+    assert info["permissions"] == grant["permissions"] and info["last_index_scan"]
+    assert info["attachment_sync"]
+    tool("create_folder", path="Work/Files")
+    pdf = "Work/Files/Doc.pdf"
+    data = base64.b64encode(b"%PDF-1.7\n").decode()
+    tool("upload_attachment", path=pdf, data=data)
+    assert tool("read_attachment", path=pdf)["data"] == data
+    assert tool("read_attachment", path=pdf, limit=4)["next_offset"] == 4
+    assert tool("read_attachment", path=pdf, offset=4)["data"] == base64.b64encode(b"-1.7\n").decode()
+    fails("upload_attachment", path=pdf, data=data)
+    fails("upload_attachment", path="Work/bad.md", data=data)
+    fails("read_attachment", path="Private.pdf")
+    fails("create_folder", path="Work/../private")
+    base = "Work/Files/Table.base"
+    created = tool("manage_bases", path=base, action="create", content="views: []")
+    tool("manage_bases", path=base, action="update", revision=created["revision"], content="views: []\n")
+    fails("manage_bases", path=base, action="update", revision=created["revision"], content="views: []")
+    assert tool("manage_bases", path=base, action="read")["content"] == "views: []\n"
+    assert len(tool("list_files", folder="Work/Files")["files"]) == 2
+    path = "Work/Files/Plan.md"
+    body = "# Today\n- [ ] draft\n# Later\n[[Draft]] [[Missing]] ![[Doc.pdf]]"
+    note = tool("create_note", path=path, content=body)
+    assert tool("read_note", path=path, section="Today")["content"] == "- [ ] draft\n"
+    assert tool("read_note", path=path, start_line=2, end_line=2)["content"] == "- [ ] draft\n"
+    assert len(tool("read_multiple_notes", paths=[path, "Work/Draft.md"])["notes"]) == 2
+    fails("read_multiple_notes", paths=[path, "Private.md"])
+    links = tool("get_outgoing_links", path=path)["links"]
+    assert [link["broken"] for link in links] == [False, True, False], links
+    task, = tool("manage_tasks", action="find", folder="Work/Files")["tasks"]
+    assert task["line"] == 2 and task["revision"] == note["revision"]
+    done = tool("manage_tasks", action="complete", path=path, line=2, revision=task["revision"])
+    section = tool("edit_section", path=path, section="Today", revision=done["revision"], content="alpha beta")
+    replacements = [{"old_text":"alpha","new_text":"new"}, {"old_text":"missing","new_text":"more"}]
+    fails("patch_note", path=path, revision=section["revision"], replacements=replacements)
+    assert tool("read_note", path=path)["revision"] == section["revision"]
+    replacements[1]["old_text"] = "beta"
+    changed = tool("patch_note", path=path, revision=section["revision"], replacements=replacements)
+    props = tool("manage_frontmatter", path=path, revision=changed["revision"], set={"tags":["team"],"published":True})
+    assert tool("read_note", path=path, section="Today")["content"] == "new more\n"
+    assert tool("get_note_history", path=path, revision=note["revision"])["content"] == body
+    assert tool("get_note_history", path=path)["versions"][0]["revision"] == changed["revision"]
+    assert {c["path"] for c in tool("get_recent_changes", since=info["cursor"])["changes"]} == {path}
+    assert [n["path"] for n in tool("index_vault", since=info["cursor"])["notes"]] == [path]
+    assert tool("index_vault", since=tool("get_vault_info")["cursor"])["notes"] == []
+    append = call("/api/grants", dict(grant,permissions=["append"]), opener=web)["key"]
+    patch = {"name":"patch_note","arguments":{"path":path,"revision":props["revision"],"operation":"append","content":"!"}}
+    assert not rpc(append,"tools/call",patch)["result"].get("isError")
+    patch["arguments"].update(operation="replace",old_text="new",new_text="old")
+    assert "error" in rpc(append,"tools/call",patch)
+    assert tool("read_note", path=path)["content"].endswith("!")
     move = {"name": "move_note", "arguments": {"path": "Work/Draft.md", "destination": "Work/Final.md",
             "revision": result["result"]["structuredContent"]["revision"]}}
     assert "error" in rpc(editor, "tools/call", move)
     grant["permissions"].append("delete")
     mover = call("/api/grants", grant, opener=web)["key"]
+    preview = rpc(mover, "tools/call", dict(move, arguments=dict(move["arguments"], preview=True)))
+    assert preview["result"]["structuredContent"]["affected_notes"] == [path], preview
+    assert preview["result"]["structuredContent"]["links"] == [{"path":path, "from":"Draft", "to":"Work/Final"}]
+    assert not (root / "vault/Work/Final.md").exists()
     moved = rpc(mover, "tools/call", move)
     assert (root / "vault/Work/Final.md").read_text() == "new", moved
     os.kill(int((root / "sync.pid").read_text()), signal.SIGTERM)
@@ -300,7 +368,7 @@ elif args[0] == "sync-list-remote":
 elif args[0] == "sync-setup":
     assert "Notes" in args and "vault-secret" in args
 elif args[0] == "sync-config":
-    assert "bidirectional" in args
+    assert "bidirectional" in args and "image,audio,video,pdf,unsupported" in args
 else:
     sys.exit(1)
 """)
@@ -312,7 +380,7 @@ exec sleep 60
     for name in ["node", "ob"]:
         (root / name).chmod(0o700)
     server = subprocess.Popen([Path("target/debug/obsidian-mcp").resolve()], cwd=root,
-                              start_new_session=True, stderr=subprocess.PIPE, env=dict(os.environ, HOME=tmp, PUBLIC_URL=origin, LISTEN_ADDR="127.0.0.1:8731",
+                              start_new_session=True, stderr=subprocess.PIPE, env=dict(os.environ, HOME=tmp, SYNC_ATTACHMENTS="true", PUBLIC_URL=origin, LISTEN_ADDR="127.0.0.1:8731",
                               PATH=tmp + os.pathsep + os.environ["PATH"]))
     try:
         for _ in range(100):

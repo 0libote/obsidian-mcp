@@ -138,6 +138,18 @@ pub async fn connect(input: V) -> Result<V, String> {
     } else {
         "pull-only"
     };
+    configure(mode).await?;
+    fs::write("sync-mode.tmp", mode)
+        .and_then(|_| fs::rename("sync-mode.tmp", MODE))
+        .map_err(|_| "Cannot save sync mode")?;
+    WAKE.notify_one();
+    Ok(json!({}))
+}
+pub fn attachments() -> bool {
+    std::env::var("SYNC_ATTACHMENTS").as_deref() == Ok("true")
+}
+
+async fn configure(mode: &str) -> Result<(), String> {
     run(
         &[
             "sync-config",
@@ -150,18 +162,19 @@ pub async fn connect(input: V) -> Result<V, String> {
             "--configs",
             "",
             "--file-types",
-            "",
+            if attachments() {
+                "image,audio,video,pdf,unsupported"
+            } else {
+                ""
+            },
             "--json",
         ],
         "Could not configure Sync. Synchronization has not started.",
     )
     .await?;
-    fs::write("sync-mode.tmp", mode)
-        .and_then(|_| fs::rename("sync-mode.tmp", MODE))
-        .map_err(|_| "Cannot save sync mode")?;
-    WAKE.notify_one();
-    Ok(json!({}))
+    Ok(())
 }
+
 pub fn status() -> String {
     if !configured() {
         return "Not connected".into();
@@ -220,6 +233,7 @@ async fn diagnostic(mut stderr: tokio::process::ChildStderr) -> &'static str {
 }
 pub fn start() {
     tokio::spawn(async {
+        let existing = configured();
         while !configured() {
             WAKE.notified().await
         }
@@ -230,6 +244,12 @@ pub fn start() {
         if !matches!(mode.as_str(), "pull-only" | "bidirectional") {
             eprintln!("Invalid Sync mode. Sync disabled.");
             return;
+        }
+        if existing {
+            while let Err(reason) = configure(&mode).await {
+                eprintln!("{reason} Retrying in {RETRY_SECONDS} seconds.");
+                sleep(Duration::from_secs(RETRY_SECONDS)).await;
+            }
         }
         WRITES.store(mode == "bidirectional", Ordering::Release);
         loop {
