@@ -126,11 +126,37 @@ fn matched_terms(terms: &[&str], title: &str, body: &str, fuzzy: bool) -> usize 
     terms.len() - missing.len()
 }
 
+fn query(args: &Args) -> Result<(&str, bool), String> {
+    let q = args
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if q.len() > 512 {
+        return Err("Query too long".into());
+    }
+    let embed = !q.is_empty()
+        && args.get("fuzzy") != Some(&Value::Bool(true))
+        && args.get("exact") != Some(&Value::Bool(true));
+    Ok((q, embed))
+}
+
+pub fn start_query(scope: &str, args: &Value) -> Option<semantic::PendingQuery> {
+    let args = args.as_object()?;
+    files::folder_filter(scope, args).ok()?;
+    let (q, embed) = query(args).ok()?;
+    if !embed {
+        return None;
+    }
+    semantic::submit(q)
+}
+
 pub(super) fn search(
     db: &Connection,
     scope: &str,
     args: &Args,
     related: bool,
+    query_vector: Option<Vec<u8>>,
 ) -> Result<Value, String> {
     let folder = files::folder_filter(scope, args)?;
     let excluded = strings(args, "exclude_folders")?
@@ -171,24 +197,11 @@ pub(super) fn search(
         }
         (text, if status == "lexical" { None } else { vector })
     } else {
-        let q = args
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if q.len() > 512 {
-            return Err("Query too long".into());
+        let (q, embed) = query(args)?;
+        if embed && query_vector.is_none() {
+            status = "lexical"
         }
-        let vector = if !q.is_empty() && !fuzzy && !exact {
-            let v = semantic::query(q);
-            if v.is_none() {
-                status = "lexical"
-            }
-            v
-        } else {
-            None
-        };
-        (q.to_owned(), vector)
+        (q.to_owned(), query_vector)
     };
     let lower = query.to_lowercase();
     let terms = query_terms(&lower, related, !exact && !fuzzy);

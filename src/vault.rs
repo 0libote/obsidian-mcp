@@ -3,6 +3,7 @@ mod history;
 mod markdown;
 mod operations;
 mod search;
+pub use search::start_query;
 pub mod semantic;
 
 type Args = serde_json::Map<String, Value>;
@@ -734,6 +735,7 @@ fn delete_note(
 }
 
 fn call_root(
+    query_vector: Option<Vec<u8>>,
     db: &Connection,
     root: &Path,
     folder: &str,
@@ -778,10 +780,12 @@ fn call_root(
             operations::modify(db, root, folder, name, obj)
         }
         "get_vault_overview" => search::overview(db, folder, obj),
-        "find_related_notes" => search::search(db, folder, obj, true),
+        "find_related_notes" => search::search(db, folder, obj, true, None),
         "list_notes" | "list" => list_notes(db, folder, obj),
         "read_note" | "read" | "read_file" | "get_note" => read_note(root, folder, obj),
-        "search_notes" | "search" | "search_files" => search::search(db, folder, obj, false),
+        "search_notes" | "search" | "search_files" => {
+            search::search(db, folder, obj, false, query_vector)
+        }
         "create_note" | "create" | "create_file" | "write_note" => {
             create_note(db, root, folder, obj)
         }
@@ -794,8 +798,14 @@ fn call_root(
     }
 }
 
-pub fn call(db: &Connection, folder: &str, name: &str, args: &Value) -> Result<Value, String> {
-    call_root(db, Path::new(VAULT_DIR), folder, name, args)
+pub fn call(
+    db: &Connection,
+    folder: &str,
+    name: &str,
+    args: &Value,
+    query_vector: Option<Vec<u8>>,
+) -> Result<Value, String> {
+    call_root(query_vector, db, Path::new(VAULT_DIR), folder, name, args)
 }
 
 pub struct ToolSpec {
@@ -1167,6 +1177,16 @@ pub fn watch(db: Arc<Mutex<Connection>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn call_root(
+        db: &Connection,
+        root: &Path,
+        folder: &str,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        super::call_root(None, db, root, folder, name, args)
+    }
 
     struct TempVault {
         root: PathBuf,
