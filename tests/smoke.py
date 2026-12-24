@@ -344,6 +344,7 @@ def simulate_sync(root):
     patch["arguments"].update(operation="replace",old_text="new",new_text="old")
     assert "error" in rpc(append,"tools/call",patch)
     assert tool("read_note", path=path)["content"].endswith("!")
+    before_move = tool("get_vault_info")["cursor"]
     move = {"name": "move_note", "arguments": {"path": "Work/Draft.md", "destination": "Work/Final.md",
             "revision": result["result"]["structuredContent"]["revision"]}}
     assert "error" in rpc(editor, "tools/call", move)
@@ -364,8 +365,18 @@ def simulate_sync(root):
     assert preview["result"]["structuredContent"]["affected_notes"] == [path], preview
     assert preview["result"]["structuredContent"]["links"] == [{"path":path, "from":"Draft", "to":"Work/Final"}]
     assert not (root / "vault/Work/Final.md").exists()
+    assert tool("get_recent_changes", since=before_move)["changes"] == []
     moved = rpc(mover, "tools/call", move)
     assert (root / "vault/Work/Final.md").read_text() == "new", moved
+    first = tool("get_recent_changes", since=before_move, limit=1)
+    created, = first["changes"]
+    assert first["has_more"] and first["cursor"] == created["id"]
+    updated, deleted = tool("get_recent_changes", since=first["cursor"])["changes"]
+    assert created["kind"] == "created" and created["moved_from"] == "Work/Draft.md"
+    assert deleted["kind"] == "deleted" and deleted["moved_to"] == "Work/Final.md"
+    assert created["move_id"] == deleted["move_id"] == created["id"]
+    assert updated["kind"] == "updated" and updated["path"] == path and "move_id" not in updated
+    assert tool("get_note_history", path="Work/Draft.md", revision=move["arguments"]["revision"])["content"] == "new"
     batch_name = "write_multiple_notes"
     schema = next(t["inputSchema"] for t in rpc(key, "tools/list", {})["result"]["tools"]
                   if t["name"] == batch_name)

@@ -57,6 +57,19 @@ pub(super) fn move_note(
         );
     }
     let tx = db.unchecked_transaction().map_err(db_err)?;
+    // The watcher may not have indexed the source or a previous destination deletion yet.
+    if !tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE path=?1 AND hash=?2)",
+            params![path, rev],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(db_err)?
+    {
+        index_written_file(&tx, root, path, &content)?;
+    }
+    remove_note_row(&tx, dest)?;
+    let before = history::cursor(&tx, "")?;
     atomic_write(root, &dest_rel, moved.as_bytes(), true)?;
     let mut written = 0;
     let result = (|| {
@@ -69,6 +82,7 @@ pub(super) fn move_note(
         }
         verify_revision(root, path, folder, &rev)?;
         remove_note_row(&tx, path)?;
+        history::link_move(&tx, before, path, dest)?;
         fs::remove_file(full).map_err(rev_err)
     })();
     if let Err(err) = result {
