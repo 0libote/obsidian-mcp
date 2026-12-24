@@ -193,6 +193,13 @@ def exercise(root):
 
 def simulate_sync(root):
     assert call("/api/setup") == {"configured": False, "claimed": True}
+    grant = {"name": "writer", "folder": "Work", "permissions": ["create"]}
+    key = call("/api/grants", grant, opener=web)["key"]
+    blocked = rpc(key, "tools/call", {"name": "create_note", "arguments": {
+        "path": "Work/Blocked.md", "content": "blocked"}})["result"]
+    assert blocked["isError"] and blocked["structuredContent"] == {
+        "error": "Writes require bidirectional Obsidian Sync.", "code": "sync_mode", "retryable": False}
+    assert not (root / "vault/Work/Blocked.md").exists()
     credentials = {"email": "test@example.org", "password": "dummy-pass", "mfa": "123456"}
     assert call("/api/login", credentials, opener=web)["vaults"] == ["Notes", "Team"]
     setup = {"vault": "Notes", "password": "vault-secret", "write": True}
@@ -204,8 +211,6 @@ def simulate_sync(root):
         if "Running" in call("/api/status", opener=web)["sync"]:
             break
         time.sleep(.1)
-    grant = {"name": "writer", "folder": "Work", "permissions": ["create"]}
-    key = call("/api/grants", grant, opener=web)["key"]
     names = {tool["name"] for tool in rpc(key, "tools/list", {})["result"]["tools"]}
     assert not names.intersection({"get_vault_overview","find_related_notes"})
     assert "error" in rpc(key,"tools/call",{"name":"get_vault_overview"})
@@ -244,10 +249,18 @@ def simulate_sync(root):
             assert data["revision"] == hashlib.sha256(written).hexdigest()
         return data
 
-    def fails(name, **args):
+    def fails(name, code, **args):
         result = rpc(editor, "tools/call", {"name": name, "arguments": args})["result"]
         assert result["isError"], result
+        error = result["structuredContent"]
+        assert error.get("code") == code and error["error"], error
+        assert json.loads(result["content"][0]["text"]) == error
+        return error["error"]
 
+    fails("read_multiple_notes", "invalid_arguments", paths=[])
+    fails("read_note", "invalid_path", path="Work/Draft.md/Child.md")
+    fails("create_note", "already_exists", path="Work/Draft.md")
+    assert fails("read_note", "not_found", path="Work/Missing.md") == "path does not exist"
     info = tool("get_vault_info")
     assert info["permissions"] == grant["permissions"] and info["last_index_scan"]
     assert info["attachment_sync"]
@@ -258,20 +271,20 @@ def simulate_sync(root):
     assert tool("read_attachment", path=pdf)["data"] == data
     assert tool("read_attachment", path=pdf, limit=4)["next_offset"] == 4
     assert tool("read_attachment", path=pdf, offset=4)["data"] == base64.b64encode(b"-1.7\n").decode()
-    fails("upload_attachment", path=pdf, data=data)
-    fails("upload_attachment", path="Work/bad.md", data=data)
-    fails("upload_attachment", path="Work/Files/Bad.pdf", data="invalid-secret!")
+    fails("upload_attachment", "already_exists", path=pdf, data=data)
+    fails("upload_attachment", "invalid_path", path="Work/bad.md", data=data)
+    fails("upload_attachment", "invalid_base64", path="Work/Files/Bad.pdf", data="invalid-secret!")
     events = str(call("/api/status", opener=web)["events"])
     for reason in ["already_exists", "invalid_path", "invalid_base64"]:
         assert f"upload_attachment · failed ({reason}) ·" in events
     for private in [pdf, data, "invalid-secret!", "invalid base64 data", editor]:
         assert private not in events
-    fails("read_attachment", path="Private.pdf")
-    fails("create_folder", path="Work/../private")
+    fails("read_attachment", "outside_scope", path="Private.pdf")
+    fails("create_folder", "invalid_path", path="Work/../private")
     base = "Work/Files/Table.base"
     created = tool("manage_bases", path=base, action="create", content="views: []")
     tool("manage_bases", path=base, action="update", revision=created["revision"], content="views: []\n")
-    fails("manage_bases", path=base, action="update", revision=created["revision"], content="views: []")
+    fails("manage_bases", "revision_mismatch", path=base, action="update", revision=created["revision"], content="views: []")
     assert tool("manage_bases", path=base, action="read")["content"] == "views: []\n"
     assert len(tool("list_files", folder="Work/Files")["files"]) == 2
     path = "Work/Files/Plan.md"
@@ -280,7 +293,7 @@ def simulate_sync(root):
     assert tool("read_note", path=path, section="Today")["content"] == "- [ ] draft\n"
     assert tool("read_note", path=path, start_line=2, end_line=2)["content"] == "- [ ] draft\n"
     assert len(tool("read_multiple_notes", paths=[path, "Work/Draft.md"])["notes"]) == 2
-    fails("read_multiple_notes", paths=[path, "Private.md"])
+    fails("read_multiple_notes", "outside_scope", paths=[path, "Private.md"])
     links = tool("get_outgoing_links", path=path)["links"]
     assert [link["broken"] for link in links] == [False, True, False], links
     task, = tool("manage_tasks", action="find", folder="Work/Files")["tasks"]
@@ -288,7 +301,7 @@ def simulate_sync(root):
     done = tool("manage_tasks", action="complete", path=path, line=2, revision=task["revision"], return_content=True)
     section = tool("edit_section", path=path, section="Today", revision=done["revision"], content="alpha beta", return_content=True)
     replacements = [{"old_text":"alpha","new_text":"new"}, {"old_text":"missing","new_text":"more"}]
-    fails("patch_note", path=path, revision=section["revision"], replacements=replacements)
+    fails("patch_note", "patch_mismatch", path=path, revision=section["revision"], replacements=replacements)
     assert tool("read_note", path=path)["revision"] == section["revision"]
     replacements[1]["old_text"] = "beta"
     changed = tool("patch_note", path=path, revision=section["revision"], replacements=replacements, return_content=True)
@@ -317,6 +330,7 @@ def simulate_sync(root):
     stale = dict(move, arguments=dict(move["arguments"], revision="private-revision"))
     failure = rpc(mover, "tools/call", stale)["result"]
     assert failure["isError"] and "private-revision" in failure["structuredContent"]["error"]
+    assert failure["structuredContent"]["code"] == "revision_mismatch"
     events = str(call("/api/status", opener=web)["events"])
     assert "patch_note · failed (patch_mismatch) ·" in events
     assert "move_note · failed (revision_mismatch) ·" in events
@@ -348,7 +362,8 @@ def simulate_sync(root):
         {"action": "delete", "path": paths[2], "revision": seeded[1]["revision"]},
     ]
     assert "error" in batch(editor, operations)
-    assert batch(mover, operations[:2] + [dict(operations[2], revision="stale")])["result"]["isError"]
+    stale_batch = batch(mover, operations[:2] + [dict(operations[2], revision="stale")])["result"]
+    assert stale_batch["isError"] and stale_batch["structuredContent"]["code"] == "revision_mismatch"
     assert not (root / "vault" / paths[0]).exists()
     assert (root / "vault" / paths[1]).read_text() == "old"
     applied = batch(mover, operations)["result"]["structuredContent"]["results"]
@@ -376,6 +391,7 @@ def simulate_sync(root):
         "revision": read["structuredContent"]["revision"]}})["result"]
     assert failed["isError"] is True, failed
     error = failed["structuredContent"]
+    assert error["code"] == "sync_unavailable", error
     assert "Sync" in error["error"] and error["retryable"] is True and error["retry_after_seconds"] == 30, error
     assert (root / "vault/Work/Final.md").read_text() == "new"
     denied = rpc(key, "tools/call", {"name": "edit_note", "arguments": {
