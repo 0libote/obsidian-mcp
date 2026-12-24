@@ -103,6 +103,12 @@ The owner dashboard shows cumulative calls, failures, permission denials, and av
 
 Recent activity shows the client name, operation, outcome and duration for individual calls. Failed calls include a fixed category such as `invalid_base64` or `revision_mismatch`. Unrecognized failures use `other`. The dashboard shows the latest 40 of 500 retained events. Durations measure server handler time through the operation, including worker and database waits inside the handler, excluding logging and network time. Usage logs omit arguments, results, error text and credentials.
 
+For HTTP diagnostics, the signed-in owner's `GET /api/status` response includes `mcpHttp`, the last 64 finished or dropped `/mcp` requests in completion order, oldest first. This history lives in memory until restart. It contains only HTTP status, outcome and microsecond timings, without identifiers, headers, payloads or error text.
+
+- `totalUs` runs from entry into the route middleware through server-side body completion, error or drop. `responseReadyUs` measures from the same start until the response is available, before body consumption. Neither measures delivery to the client.
+- For `tools/list` and `tools/call`, `preHandlerUs` includes origin checks, authentication, input and dispatch. `handlerUs` spans the handler including audit and result construction. `transportUs` covers the remaining time after the handler, including protocol serialization and body polling.
+- Unreached milestones are null, including handler timings for authentication failures and protocol-only requests. `complete` describes the HTTP body even for error responses. `body_error` indicates a failed frame and `dropped` means the server stopped processing the request or body before observing completion. Detached work can outlive a dropped request.
+
 ## Development
 
 Use Rust 1.98, Bun 1.5 and Linux. The production image installs Node 24 for the official CLI. Local tests use a simulated Sync process and temporary data. Leave port 8731 free.

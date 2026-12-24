@@ -141,6 +141,7 @@ fn record(
 struct Client {
     app: App,
     token: String,
+    timing: Arc<timing::Handler>,
 }
 struct Grant {
     name: String,
@@ -243,6 +244,7 @@ impl ServerHandler for Client {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let _handler = self.timing.enter();
         let start = Instant::now();
         let db = self.app.db.lock().map_err(|_| database_error())?;
         let grant = self.grant(&db)?;
@@ -271,6 +273,7 @@ impl ServerHandler for Client {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let _handler = self.timing.enter();
         let start = Instant::now();
         let client = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -375,10 +378,15 @@ fn attachment_result(value: V) -> CallToolResult {
     result
 }
 
-pub async fn handle(State(app): State<App>, request: axum::extract::Request) -> Response {
+pub async fn handle(
+    State(app): State<App>,
+    axum::Extension(timing): axum::Extension<Arc<timing::Handler>>,
+    request: axum::extract::Request,
+) -> Response {
     let client = Client {
         app: app.clone(),
         token: hash(bearer(request.headers())),
+        timing,
     };
     let access = app
         .db
