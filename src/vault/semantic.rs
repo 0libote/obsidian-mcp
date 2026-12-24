@@ -47,13 +47,21 @@ pub fn status(db: &Connection, folder: &str) -> &'static str {
     }
 }
 
-pub(super) fn query(text: &str) -> Option<Vec<u8>> {
+pub struct PendingQuery(mpsc::Receiver<Vec<u8>>);
+
+impl PendingQuery {
+    pub fn wait(self) -> Option<Vec<u8>> {
+        self.0.recv_timeout(Duration::from_millis(750)).ok()
+    }
+}
+
+pub(super) fn submit(text: &str) -> Option<PendingQuery> {
     if !READY.load(Ordering::Acquire) {
         return None;
     }
     let (tx, rx) = mpsc::channel();
     REQUESTS.get()?.try_send((text.to_owned(), tx)).ok()?;
-    rx.recv_timeout(Duration::from_millis(750)).ok()
+    Some(PendingQuery(rx))
 }
 
 pub(super) fn similarity(a: &[u8], b: &[u8]) -> f32 {

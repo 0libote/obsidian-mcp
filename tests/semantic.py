@@ -1,4 +1,5 @@
 """Exercise a disposable vault with a real local model and with inference disabled."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -27,9 +28,9 @@ def wait_for(check):
 
 
 @contextmanager
-def server(root, model):
+def server(root, model, **options):
     env = dict(os.environ, PUBLIC_URL=origin, LISTEN_ADDR="127.0.0.1:8731",
-               HOME=str(root), OBSIDIAN_MODEL_DIR=model)
+               HOME=str(root), OBSIDIAN_MODEL_DIR=model, **options)
     process = subprocess.Popen([binary], cwd=root, env=env, stderr=subprocess.PIPE)
 
     def started():
@@ -63,6 +64,44 @@ def paths(query, **args):
 
 def ready():
     return tool("get_vault_overview")["semantic_status"] == "ready"
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    # Hold inference until the owner has removed search access.
+    encoder = root / "encoder"
+    (root / "model.onnx").touch()
+    encoder.write_text("""#!/usr/bin/python3
+import json, sys, time
+from pathlib import Path
+for line in sys.stdin:
+    if json.loads(line) == "probe":
+        Path("started").touch()
+        while not Path("resume").exists():
+            time.sleep(.005)
+    sys.stdout.buffer.write(bytes(384 * 4))
+    sys.stdout.flush()
+""")
+    encoder.chmod(0o700)
+    with server(root, str(root), OBSIDIAN_PYTHON=str(encoder)):
+        call("/api/claim", {"key": (root / "owner").read_text().strip(),
+                            "username": "tester", "password": "x"}, opener=web)
+        key = call("/api/grants", {"name": "test", "folder": "FTL",
+                                   "permissions": ["read", "search"]}, opener=web)["key"]
+        wait_for(ready)
+        grant = call("/api/status", opener=web)["grants"][0]
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(rpc, key, "tools/call",
+                                  {"name": "search_notes", "arguments": {"query": "probe"}})
+            try:
+                wait_for((root / "started").exists)
+                edit = dict(id=grant["id"], name="test", folder="FTL", permissions=["read"])
+                call("/api/edit", edit, opener=web)
+            finally:
+                (root / "resume").touch()
+            assert pending.result()["error"]["message"] == "Access denied"
+            usage = {row["operation"]: row for row in call("/api/status", opener=web)["usage"]}
+            assert usage["search_notes"]["denials"] == 1 and usage["search_notes"]["failures"] == 0
 
 
 with tempfile.TemporaryDirectory() as tmp:

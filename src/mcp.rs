@@ -274,8 +274,9 @@ impl ServerHandler for Client {
         let start = Instant::now();
         let client = self.clone();
         tokio::task::spawn_blocking(move || {
-            let db = client.app.db.lock().map_err(|_| database_error())?;
-            let grant = client.grant(&db)?;
+            let lock = || client.app.db.lock().map_err(|_| database_error());
+            let mut db = lock()?;
+            let mut grant = client.grant(&db)?;
             let name = request.name.as_ref();
             let Some(tool) = vault::TOOLS.iter().find(|t| t.name == name) else {
                 record(&db, &grant, "unknown", Outcome::Failed("unknown_tool"), start);
@@ -301,7 +302,22 @@ impl ServerHandler for Client {
                 record(&db, &grant, tool.name, Outcome::Failed(reason), start);
                 return Ok(CallToolResult::structured_error(error).into());
             }
-            let mut result = vault::call(&db, &grant.folder, name, &args);
+            let vector = if name == "search_notes"
+                && let Some(pending) = vault::start_query(&grant.folder, &args)
+            {
+                drop(db);
+                let vector = pending.wait();
+                db = lock()?;
+                grant = client.grant(&db)?;
+                if grant.permission(tool, &args).is_none() {
+                    record(&db, &grant, tool.name, Outcome::Denied, start);
+                    return Err(denied());
+                }
+                vector
+            } else {
+                None
+            };
+            let mut result = vault::call(&db, &grant.folder, name, &args, vector);
             if name == "get_vault_info"
                 && let Ok(info) = &mut result
             {
