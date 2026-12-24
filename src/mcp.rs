@@ -46,7 +46,61 @@ pub fn usage(db: &Connection) -> rusqlite::Result<Vec<V>> {
     .collect()
 }
 
-fn record(db: &Connection, grant: &Grant, operation: &str, outcome: &str, start: Instant) {
+enum Outcome {
+    Success,
+    Denied,
+    Failed(&'static str),
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Success => f.write_str("ok"),
+            Self::Denied => f.write_str("denied"),
+            Self::Failed(reason) => write!(f, "failed ({reason})"),
+        }
+    }
+}
+
+// Vault errors can include caller input. Only fixed labels may reach the audit log.
+fn vault_failure(error: &str) -> &'static str {
+    match error {
+        "invalid base64 data" => "invalid_base64",
+        "note already exists" | "destination already exists" => "already_exists",
+        "note does not exist" | "path does not exist" => "not_found",
+        "old_text must match exactly once" => "patch_mismatch",
+        "path is outside the allowed folder scope" => "outside_scope",
+        "Note exceeds 8 MiB" | "Base exceeds 8 MiB" | "batch exceeds 8 MiB" => "size_limit",
+        "expected a non-Markdown file inside the granted folder"
+        | "only Markdown (.md) files are supported"
+        | "use manage_bases for .base files only"
+        | "destination contains unsupported link characters"
+        | "destination is inside source"
+        | "path must not be empty"
+        | "path contains invalid characters"
+        | "path must not start or end with a slash"
+        | "path contains a disallowed path segment"
+        | "symlinks are not allowed in the vault" => "invalid_path",
+        "invalid patch operation"
+        | "expected 1–100 replacements"
+        | "preview must be boolean"
+        | "tool arguments must be a JSON object" => "invalid_arguments",
+        _ if error.starts_with("missing or invalid string argument ") => "invalid_arguments",
+        "Base revision mismatch" => "revision_mismatch",
+        _ if error.starts_with("revision mismatch: expected ") => "revision_mismatch",
+        _ if error.starts_with("vault database error: ") => "database",
+        _ if error.starts_with("vault error: ") => "vault_error",
+        _ => "other",
+    }
+}
+
+fn record(
+    db: &Connection,
+    grant: &Grant,
+    operation: &'static str,
+    outcome: Outcome,
+    start: Instant,
+) {
     let us = start.elapsed().as_micros() as i64;
     if db
         .execute(
@@ -54,7 +108,12 @@ fn record(db: &Connection, grant: &Grant, operation: &str, outcome: &str, start:
          ON CONFLICT(operation) DO UPDATE SET calls = calls + 1,
          failures = failures + excluded.failures, denials = denials + excluded.denials,
          total_us = total_us + excluded.total_us, max_us = max(max_us, excluded.max_us)",
-            params![operation, outcome == "failed", outcome == "denied", us],
+            params![
+                operation,
+                matches!(outcome, Outcome::Failed(_)),
+                matches!(outcome, Outcome::Denied),
+                us
+            ],
         )
         .is_err()
     {
@@ -260,7 +319,11 @@ impl ServerHandler for Client {
             &db,
             &grant,
             "tools/list",
-            if result.is_ok() { "ok" } else { "failed" },
+            if result.is_ok() {
+                Outcome::Success
+            } else {
+                Outcome::Failed("invalid_definition")
+            },
             start,
         );
         result
@@ -277,12 +340,12 @@ impl ServerHandler for Client {
             let grant = client.grant(&db)?;
             let name = request.name.as_ref();
             let Some(tool) = vault::TOOLS.iter().find(|t| t.name == name) else {
-                record(&db, &grant, "unknown", "failed", start);
+                record(&db, &grant, "unknown", Outcome::Failed("unknown_tool"), start);
                 return Err(ErrorData::invalid_params("Unknown tool", None));
             };
             let args = request.arguments.map(V::Object).unwrap_or(V::Null);
             let Some(permission) = grant.permission(tool, &args) else {
-                record(&db, &grant, name, "denied", start);
+                record(&db, &grant, tool.name, Outcome::Denied, start);
                 return Err(denied());
             };
             let bidirectional = sync::bidirectional();
@@ -296,7 +359,8 @@ impl ServerHandler for Client {
                 } else {
                     json!({"error": "Writes require bidirectional Obsidian Sync.", "retryable": false})
                 };
-                record(&db, &grant, name, "failed", start);
+                let reason = if bidirectional { "sync_unavailable" } else { "sync_mode" };
+                record(&db, &grant, tool.name, Outcome::Failed(reason), start);
                 return Ok(CallToolResult::structured_error(error).into());
             }
             let mut result = vault::call(&db, &grant.folder, name, &args);
@@ -325,8 +389,11 @@ impl ServerHandler for Client {
             record(
                 &db,
                 &grant,
-                name,
-                if result.is_ok() { "ok" } else { "failed" },
+                tool.name,
+                match &result {
+                    Ok(_) => Outcome::Success,
+                    Err(error) => Outcome::Failed(vault_failure(error)),
+                },
                 start,
             );
             Ok(match result {
@@ -402,4 +469,14 @@ pub async fn handle(State(app): State<App>, request: axum::extract::Request) -> 
     let service: StreamableHttpService<Client, LocalSessionManager> =
         StreamableHttpService::new(move || Ok(client.clone()), Default::default(), config);
     service.oneshot(request).await.unwrap().into_response()
+}
+
+#[test]
+fn audit_categories_discard_untrusted_error_details() {
+    assert_eq!(vault_failure("unexpected private detail"), "other");
+    assert_eq!(vault_failure("vault error: private/file.md"), "vault_error");
+    assert_eq!(
+        vault_failure("vault database error: private query"),
+        "database"
+    );
 }

@@ -171,6 +171,7 @@ def exercise(root):
     usage = {row["operation"]: row for row in status["usage"]}
     assert usage["search_notes"]["denials"] == 1 and usage["unknown"]["failures"] == 1
     assert "search_notes · denied" in str(status["events"])
+    assert "unknown · failed (unknown_tool) ·" in str(status["events"])
     for private in [key, "Private.md", "classified", "welcome", "saffron", "untrusted-name"]:
         assert private not in str(status["events"]) + str(usage)
     for bad in [
@@ -276,6 +277,12 @@ def simulate_sync(root):
     assert tool("read_attachment", path=pdf, offset=4)["data"] == base64.b64encode(b"-1.7\n").decode()
     fails("upload_attachment", path=pdf, data=data)
     fails("upload_attachment", path="Work/bad.md", data=data)
+    fails("upload_attachment", path="Work/Files/Bad.pdf", data="invalid-secret!")
+    events = str(call("/api/status", opener=web)["events"])
+    for reason in ["already_exists", "invalid_path", "invalid_base64"]:
+        assert f"upload_attachment · failed ({reason}) ·" in events
+    for private in [pdf, data, "invalid-secret!", "invalid base64 data", editor]:
+        assert private not in events
     fails("read_attachment", path="Private.pdf")
     fails("create_folder", path="Work/../private")
     base = "Work/Files/Table.base"
@@ -320,6 +327,16 @@ def simulate_sync(root):
     assert "error" in rpc(editor, "tools/call", move)
     grant["permissions"].append("delete")
     mover = call("/api/grants", grant, opener=web)["key"]
+    stale = dict(move, arguments=dict(move["arguments"], revision="private-revision"))
+    failure = rpc(mover, "tools/call", stale)["result"]
+    assert failure["isError"] and "private-revision" in failure["structuredContent"]["error"]
+    events = str(call("/api/status", opener=web)["events"])
+    assert "patch_note · failed (patch_mismatch) ·" in events
+    assert "move_note · failed (revision_mismatch) ·" in events
+    assert "move_note · denied ·" in events
+    for private in [mover, path, "Work/Final.md", "alpha", "private-revision",
+                    move["arguments"]["revision"], "revision mismatch:", "old_text"]:
+        assert private not in events
     preview = rpc(mover, "tools/call", dict(move, arguments=dict(move["arguments"], preview=True)))
     assert preview["result"]["structuredContent"]["affected_notes"] == [path], preview
     assert preview["result"]["structuredContent"]["links"] == [{"path":path, "from":"Draft", "to":"Work/Final"}]
@@ -393,7 +410,9 @@ exec sleep 60
             time.sleep(.05)
         exercise(root)
         simulate_sync(root)
-        usage = {r["operation"]: r for r in call("/api/status", opener=web)["usage"]}
+        status = call("/api/status", opener=web)
+        assert "edit_note · failed (sync_unavailable) ·" in str(status["events"])
+        usage = {r["operation"]: r for r in status["usage"]}
         assert usage["edit_note"]["failures"] == usage["edit_note"]["denials"] == 1
         print("MCP, scope isolation, revocation and OAuth checks passed")
     finally:
