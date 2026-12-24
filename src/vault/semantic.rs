@@ -14,20 +14,28 @@ static REQUESTS: OnceLock<mpsc::SyncSender<Request>> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
-    db.execute_batch("
-        CREATE TABLE IF NOT EXISTS minilm_v1(path TEXT PRIMARY KEY, vector BLOB);
-        CREATE INDEX IF NOT EXISTS pending ON minilm_v1(path) WHERE vector IS NULL;
-        CREATE TRIGGER IF NOT EXISTS embed_create AFTER INSERT ON notes BEGIN
-            INSERT OR REPLACE INTO minilm_v1(path) VALUES(new.path);
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(
+        "
+        DROP TRIGGER IF EXISTS embed_create;
+        DROP TRIGGER IF EXISTS embed_edit;
+        DROP TRIGGER IF EXISTS embed_delete;
+        DROP TABLE IF EXISTS minilm_v1;
+        CREATE TABLE IF NOT EXISTS minilm_v2(path TEXT PRIMARY KEY, vector BLOB);
+        CREATE INDEX IF NOT EXISTS pending ON minilm_v2(path) WHERE vector IS NULL;
+        CREATE TRIGGER embed_create AFTER INSERT ON notes BEGIN
+            INSERT OR REPLACE INTO minilm_v2(path) VALUES(new.path);
         END;
-        CREATE TRIGGER IF NOT EXISTS embed_edit AFTER UPDATE OF hash ON notes WHEN old.hash!=new.hash BEGIN
-            UPDATE minilm_v1 SET vector=NULL WHERE path=new.path;
+        CREATE TRIGGER embed_edit AFTER UPDATE OF hash ON notes WHEN old.hash!=new.hash BEGIN
+            UPDATE minilm_v2 SET vector=NULL WHERE path=new.path;
         END;
-        CREATE TRIGGER IF NOT EXISTS embed_delete AFTER DELETE ON notes BEGIN
-            DELETE FROM minilm_v1 WHERE path=old.path;
+        CREATE TRIGGER embed_delete AFTER DELETE ON notes BEGIN
+            DELETE FROM minilm_v2 WHERE path=old.path;
         END;
-        INSERT OR IGNORE INTO minilm_v1(path) SELECT path FROM notes;
-    ")
+        INSERT OR IGNORE INTO minilm_v2(path) SELECT path FROM notes;
+    ",
+    )?;
+    tx.commit()
 }
 
 pub fn status(db: &Connection, folder: &str) -> &'static str {
@@ -35,7 +43,7 @@ pub fn status(db: &Connection, folder: &str) -> &'static str {
         return "lexical";
     }
     let pending = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM minilm_v1 WHERE vector IS NULL
+        "SELECT EXISTS(SELECT 1 FROM minilm_v2 WHERE vector IS NULL
          AND (?1='' OR (path>=?1||'/' AND path<?1||'0')))",
         [folder],
         |r| r.get::<_, bool>(0),
@@ -68,10 +76,65 @@ pub(super) fn similarity(a: &[u8], b: &[u8]) -> f32 {
     fn floats(v: &[u8; BYTES]) -> impl Iterator<Item = f32> {
         v.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes)
     }
-    let (Ok(a), Ok(b)) = (a.try_into(), b.try_into()) else {
+    let (left, tail_a) = a.as_chunks::<BYTES>();
+    let (right, tail_b) = b.as_chunks::<BYTES>();
+    if !tail_a.is_empty() || !tail_b.is_empty() {
         return 0.;
-    };
-    floats(a).zip(floats(b)).map(|(x, y)| x * y).sum()
+    }
+    left.iter()
+        .flat_map(|x| {
+            right
+                .iter()
+                .map(move |y| floats(x).zip(floats(y)).map(|(a, b)| a * b).sum::<f32>())
+        })
+        .fold(0., f32::max)
+}
+
+fn sections(text: &str, title: &str) -> Vec<String> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+
+    let mut sections = Vec::new();
+    let mut section = String::new();
+    let mut line = String::new();
+    let mut prose = false;
+    let mut link = false;
+    let mut skip = false;
+    for event in metadata::parser(text) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                if !section.is_empty() && sections.len() < 3 {
+                    sections.push(std::mem::take(&mut section));
+                }
+                skip = true;
+            }
+            Event::Start(Tag::MetadataBlock(_)) => skip = true,
+            Event::End(TagEnd::Heading(_) | TagEnd::MetadataBlock(_)) => skip = false,
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => link = true,
+            Event::End(TagEnd::Link | TagEnd::Image) => link = false,
+            Event::Text(t) | Event::Code(t) if !skip => {
+                prose |= !link && t.contains(char::is_alphanumeric);
+                line.push_str(&t);
+            }
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::CodeBlock) => {
+                if prose {
+                    section.push_str(line.trim());
+                    section.push('\n');
+                }
+                line.clear();
+                prose = false;
+            }
+            _ => {}
+        }
+    }
+    if !section.is_empty() {
+        sections.push(section);
+    }
+    if sections.is_empty() {
+        sections.push(title.to_owned());
+    }
+    sections
 }
 
 pub(super) fn start(database: PathBuf) {
@@ -110,11 +173,11 @@ pub(super) fn start(database: PathBuf) {
             db.busy_timeout(Duration::from_millis(300))?;
             let mut pending = db.prepare(
                 "SELECT n.path,n.hash,substr(n.content,1,12000)
-                 FROM minilm_v1 v JOIN notes n USING(path)
+                 FROM minilm_v2 v JOIN notes n USING(path)
                  WHERE v.vector IS NULL ORDER BY v.path LIMIT 1",
             )?;
             let mut save = db.prepare(
-                "UPDATE minilm_v1 SET vector=?1 WHERE path=?2
+                "UPDATE minilm_v2 SET vector=?1 WHERE path=?2
                  AND EXISTS(SELECT 1 FROM notes WHERE path=?2 AND hash=?3)",
             )?;
             encode("ready")?;
@@ -134,7 +197,13 @@ pub(super) fn start(database: PathBuf) {
                         .file_stem()
                         .unwrap_or_default()
                         .to_string_lossy();
-                    let vector = encode(&format!("{title}\n{text}"))?;
+                    let mut vector = Vec::new();
+                    for section in sections(&text, &title) {
+                        vector.extend(encode(&section)?);
+                        if let Ok((text, reply)) = rx.try_recv() {
+                            let _ = reply.send(encode(&text)?);
+                        }
+                    }
                     // Watcher updates can supersede a job while inference runs.
                     if let Err(err) = save.execute(params![vector, path, hash])
                         && err.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy)
@@ -142,9 +211,6 @@ pub(super) fn start(database: PathBuf) {
                         return Err(err.into());
                     }
                 } else if let Ok((text, reply)) = rx.recv_timeout(Duration::from_millis(250)) {
-                    let _ = reply.send(encode(&text)?);
-                }
-                if let Ok((text, reply)) = rx.try_recv() {
                     let _ = reply.send(encode(&text)?);
                 }
             }

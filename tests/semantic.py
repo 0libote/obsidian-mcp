@@ -152,8 +152,37 @@ with tempfile.TemporaryDirectory() as tmp:
     if not model:
         print("Lexical fallback checks passed. Set OBSIDIAN_MODEL_DIR for real inference.")
         raise SystemExit
+    queries = ["electricity outage food rescue using mobile cooling",
+               "keeping groceries safe when power cuts occur"]
+    cargo, produce, choir, stars = [f"FTL/Trials/2025-10-02 ID-{i}.md" for i in range(4)]
+    for path, sentence in zip([cargo, produce, choir, stars], [
+        "If the mains fails, move perishable cargo to a refrigerated lorry before spoilage.",
+        "During a blackout, preserve fresh produce by transferring it into a cold van.",
+        "The choir rehearses four part harmonies for a concert.",
+        "Astronomers observe distant stars through a telescope.",
+    ]):
+        file = vault / path
+        file.parent.mkdir(exist_ok=True)
+        fixtures[path] = (f"---\ntags: [shared, sample]\nstatus: active\n---\n# {file.stem}\n"
+                          f"{sentence}\n\n[[Index]] [Reference](guide.md)")
+        file.write_text(fixtures[path])
+
     with server(root, model):
         wait_for(ready)
+        for query in queries:
+            hits = paths(query, folder="FTL/Trials")
+            assert set(hits) == {cargo, produce}, (query, hits)
+            assert not paths(query, exclude_folders=["FTL/Trials"])
+        mixed = vault / cargo
+        mixed.write_text("# Music\nThe choir rehearses four part harmonies for a concert.\n"
+                         "# Plan\nIf the mains fails, move perishable cargo to a refrigerated lorry before spoilage.")
+        wait_for(lambda: set(paths("rehearses", exact=True, folder="FTL/Trials")) == {cargo, choir})
+        wait_for(ready)
+        assert set(paths(queries[0], folder="FTL/Trials")) == {cargo, produce}
+        mixed.write_text(fixtures[stars])
+        wait_for(lambda: not paths("lorry", exact=True))
+        wait_for(ready)
+        assert paths(queries[0], folder="FTL/Trials") == [produce]
         for query in ["CTC", "CTC formulas", "how do we calculate import costs"]:
             results = paths(query)
             assert results and results[0] == pricing, (query, results)
@@ -192,8 +221,8 @@ with tempfile.TemporaryDirectory() as tmp:
         wait_for(ready)
         assert not paths(phrase), paths(phrase)
         with sqlite3.connect(root / "state.sqlite") as db:
-            assert db.execute("SELECT count(*) FROM minilm_v1 WHERE path IN (?,?)",
+            assert db.execute("SELECT count(*) FROM minilm_v2 WHERE path IN (?,?)",
                               (health, "FTL/Moved.md")).fetchone() == (0,)
-            assert db.execute("SELECT length(vector) FROM minilm_v1 WHERE path=?",
+            assert db.execute("SELECT length(vector) FROM minilm_v2 WHERE path=?",
                               (pricing,)).fetchone() == (1536,)
     print("Lexical fallback, MiniLM retrieval, scope, privacy and lifecycle passed")

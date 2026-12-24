@@ -12,7 +12,7 @@ const LINK_CHARS: &percent_encoding::AsciiSet = &CONTROLS
     .add(b'<')
     .add(b'>');
 
-fn parser(text: &str) -> Parser<'_> {
+pub(super) fn parser(text: &str) -> Parser<'_> {
     Parser::new_ext(
         text,
         Options::ENABLE_WIKILINKS | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,

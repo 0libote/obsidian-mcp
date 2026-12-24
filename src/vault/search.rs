@@ -187,7 +187,7 @@ pub(super) fn search(
         let (text, vector) = db
             .query_row(
                 "SELECT substr(content,1,12000),vector
-             FROM notes JOIN minilm_v1 USING(path) WHERE path=?",
+             FROM notes JOIN minilm_v2 USING(path) WHERE path=?",
                 [path],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
             )
@@ -231,7 +231,7 @@ pub(super) fn search(
         .join(" OR ");
     let mut stmt = db.prepare(
         "SELECT n.path,v.vector,n.rowid IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?1)
-         FROM notes n LEFT JOIN minilm_v1 v ON n.path=v.path
+         FROM notes n LEFT JOIN minilm_v2 v ON n.path=v.path
          WHERE (?2='' OR (n.path>=?2||'/' AND n.path<?2||'0'))
          AND n.mtime>=?3 AND n.mtime<?4 ORDER BY n.path",
     ).map_err(db_err)?;
