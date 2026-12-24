@@ -533,6 +533,16 @@ fn read_existing(
     rel_path: &str,
     folder: &str,
 ) -> Result<(PathBuf, Vec<u8>, String), String> {
+    let (full, bytes) = read_note_bytes(root, rel_path, folder)?;
+    let rev = revision(&bytes);
+    Ok((full, bytes, rev))
+}
+
+fn read_note_bytes(
+    root: &Path,
+    rel_path: &str,
+    folder: &str,
+) -> Result<(PathBuf, Vec<u8>), String> {
     validate_note_path(rel_path, folder)?;
     let rel = normalize_rel(rel_path)?;
     let full = checked_existing_file(root, &rel)?;
@@ -540,8 +550,7 @@ fn read_existing(
         return Err("Note exceeds 8 MiB".into());
     }
     let bytes = fs::read(&full).map_err(rev_err)?;
-    let rev = revision(&bytes);
-    Ok((full, bytes, rev))
+    Ok((full, bytes))
 }
 
 fn index_written_file(
@@ -856,7 +865,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "read_multiple_notes",
-        description: "Read up to 50 notes together, up to 8 MiB total. Optional range applies to every note.",
+        description: "Read up to 50 notes (8 MiB total) in input order, each with its revision. A section or line range applies to all notes. One error fails the batch.",
         properties: || json!({"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},"section":{"type":"string"},"include_heading":{"type":"boolean"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
         required: Some(&["paths"]),
     },
@@ -990,7 +999,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "read_note",
-        description: "Read a note, section body or inclusive 1-based lines. Revision covers the entire note.",
+        description: "Read a note, section body or inclusive 1-based lines. Revision covers the entire note. For multiple paths with the same options, prefer read_multiple_notes.",
         properties: || json!({"path":{"type":"string"},"section":{"type":"string"},"include_heading":{"type":"boolean"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
         required: Some(&["path"]),
     },

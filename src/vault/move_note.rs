@@ -43,12 +43,12 @@ pub(super) fn move_note(
             continue;
         }
         let rel = relative_string(root, &file).ok_or("invalid note path")?;
-        let (_, bytes, hash) = read_existing(root, &rel, folder)?;
+        let (_, bytes) = read_note_bytes(root, &rel, folder)?;
         let Ok(old) = String::from_utf8(bytes) else {
             continue;
         };
         if let Some(next) = links.rewrite_tracking(&rel, &old, dest, affected.as_mut()) {
-            changes.push((rel, hash, old, next));
+            changes.push((rel, old, next));
         }
     }
     if let Some(links) = affected {
@@ -61,8 +61,8 @@ pub(super) fn move_note(
     let mut written = 0;
     let result = (|| {
         index_written_file(&tx, root, dest, &moved)?;
-        for (rel, hash, _, next) in &changes {
-            verify_revision(root, rel, folder, hash)?;
+        for (rel, old, next) in &changes {
+            verify_revision(root, rel, folder, &revision(old.as_bytes()))?;
             atomic_write(root, Path::new(rel), next.as_bytes(), false)?;
             written += 1;
             index_written_file(&tx, root, rel, next)?;
@@ -73,7 +73,7 @@ pub(super) fn move_note(
     })();
     if let Err(err) = result {
         let mut failed = false;
-        for (rel, _, old, next) in &changes[..written] {
+        for (rel, old, next) in &changes[..written] {
             failed |= verify_revision(root, rel, folder, &revision(next.as_bytes()))
                 .and_then(|_| atomic_write(root, Path::new(rel), old.as_bytes(), false))
                 .is_err();
