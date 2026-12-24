@@ -171,6 +171,16 @@ impl Grant {
 
     fn permission(&self, tool: &vault::ToolSpec, args: &V) -> Option<&'static str> {
         let permission = match tool.name {
+            "write_multiple_notes" => {
+                let operations = args["operations"].as_array()?;
+                let permitted = |op: &V| {
+                    ["create", "edit", "delete"]
+                        .into_iter()
+                        .find(|&action| op["action"] == action && self.has(action))
+                };
+                let (first, rest) = operations.split_first()?;
+                return permitted(first).filter(|_| rest.iter().all(|op| permitted(op).is_some()));
+            }
             "move_note" if !["read", "create", "delete"].iter().all(|p| self.has(p)) => {
                 return None;
             }
@@ -195,6 +205,11 @@ impl Grant {
             return None;
         }
         let mut def = tool.definition();
+        if tool.name == "write_multiple_notes" {
+            let actions = def["inputSchema"]["properties"]["operations"]["items"]["properties"]["action"]["enum"].as_array_mut()?;
+            actions.retain(|action| action.as_str().is_some_and(|a| self.has(a)));
+            return (!actions.is_empty() && sync::bidirectional()).then_some(def);
+        }
         let (field, actions) = match tool.name {
             "manage_tasks" => ("action", &["find", "add", "complete", "update"][..]),
             "manage_bases" => ("action", &["read", "create", "update"][..]),
@@ -332,6 +347,13 @@ impl ServerHandler for Client {
             }
             if name == "upload_attachment" && let Ok(upload) = &mut result {
                 upload["attachment_sync"] = json!(sync::attachments());
+            }
+            if name == "write_multiple_notes"
+                && let Ok(batch) = &result
+                && let Some(error) = batch["error"].as_str()
+            {
+                record(&db, &grant, tool.name, Outcome::Failed(vault_failure(error)), start);
+                return Ok(CallToolResult::structured_error(batch.clone()).into());
             }
             record(
                 &db,
