@@ -50,6 +50,19 @@ Use a vault-relative folder such as `Projects/Work`. An empty folder covers the 
 
 Refresh your client's tool list after upgrading. Existing clients can still call `list_notes`, `list_folders`, `list_attachments`, `search_by_tag` and `append_note` directly. Discovery advertises the consolidated tools. Review existing grants before upgrading, especially Read access to historical content, deleted notes and attachments.
 
+### Tool errors
+
+When a tool returns `isError: true`, use `structuredContent.code` for recovery and `structuredContent.error` for the message. The text block contains the same JSON. Access denials and unknown tools remain JSON-RPC errors.
+
+- `not_found` — check the path.
+- `already_exists` — choose an unused destination or read the existing file.
+- `revision_mismatch` — read the latest content and reconcile changes before retrying.
+- `patch_mismatch` — choose text that matches exactly once.
+- `sync_unavailable` — wait `retry_after_seconds` before retrying.
+- `sync_mode` — writes require bidirectional Sync. `retryable` is false.
+
+Other codes include `invalid_arguments`, `invalid_path`, `outside_scope`, `size_limit`, `invalid_base64`, `database` and `vault_error`. Handle unknown codes like `other` and surface the message.
+
 ### Browse and search
 
 - `get_vault_overview` returns the indexed Markdown count, up to 40 folder paths with recursive counts, eight starting notes and eight recent changes within the grant or a narrower `folder`. Starting notes favor guide and overview titles, then larger current notes. Empty folders and attachments remain available through `list_files`.

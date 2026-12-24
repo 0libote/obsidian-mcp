@@ -88,8 +88,21 @@ fn vault_failure(error: &str) -> &'static str {
         | "path contains invalid characters"
         | "path must not start or end with a slash"
         | "path contains a disallowed path segment"
+        | "path parent is not a directory"
+        | "path component is not a directory"
+        | "path is not a regular file"
+        | "target is not a regular file"
+        | "path is not a directory"
+        | "not a directory"
+        | "path escapes the vault"
         | "symlinks are not allowed in the vault" => "invalid_path",
         "invalid patch operation"
+        | "expected 1–20 operations"
+        | "expected 1–50 paths"
+        | "invalid note operation"
+        | "duplicate or conflicting note paths"
+        | "argument `content` must be a string"
+        | "argument `path` must be a string"
         | "expected 1–100 replacements"
         | "return_content must be boolean"
         | "preview must be boolean"
@@ -320,6 +333,11 @@ impl ServerHandler for Client {
                 record(&db, &grant, tool.name, Outcome::Denied, start);
                 return Err(denied());
             };
+            let failure = |db: &Connection, grant: &Grant, code, mut payload: V| {
+                record(db, grant, tool.name, Outcome::Failed(code), start);
+                payload["code"] = json!(code);
+                Ok(CallToolResult::structured_error(payload).into())
+            };
             let bidirectional = sync::bidirectional();
             if !matches!(permission, "read" | "search") && (!bidirectional || !sync::running()) {
                 let error = if bidirectional {
@@ -332,8 +350,7 @@ impl ServerHandler for Client {
                     json!({"error": "Writes require bidirectional Obsidian Sync.", "retryable": false})
                 };
                 let reason = if bidirectional { "sync_unavailable" } else { "sync_mode" };
-                record(&db, &grant, tool.name, Outcome::Failed(reason), start);
-                return Ok(CallToolResult::structured_error(error).into());
+                return failure(&db, &grant, reason, error);
             }
             let vector = if name == "search_notes"
                 && let Some(pending) = vault::start_query(&grant.folder, &args)
@@ -363,28 +380,18 @@ impl ServerHandler for Client {
             if name == "upload_attachment" && let Ok(upload) = &mut result {
                 upload["attachment_sync"] = json!(sync::attachments());
             }
-            if name == "write_multiple_notes"
-                && let Ok(batch) = &result
-                && let Some(error) = batch["error"].as_str()
-            {
-                record(&db, &grant, tool.name, Outcome::Failed(vault_failure(error)), start);
-                return Ok(CallToolResult::structured_error(batch.clone()).into());
+            let value = match result {
+                Err(error) => return failure(&db, &grant, vault_failure(&error), json!({"error": error})),
+                Ok(value) => value,
+            };
+            if name == "write_multiple_notes" && let Some(error) = value["error"].as_str() {
+                return failure(&db, &grant, vault_failure(error), value);
             }
-            record(
-                &db,
-                &grant,
-                tool.name,
-                match &result {
-                    Ok(_) => Outcome::Success,
-                    Err(error) => Outcome::Failed(vault_failure(error)),
-                },
-                start,
-            );
-            Ok(match result {
-                Ok(v) if name == "read_attachment" && v["offset"] == 0 && v["next_offset"].is_null() => attachment_result(v).into(),
-                Ok(v) => CallToolResult::structured(v).into(),
-                Err(e) => CallToolResult::structured_error(json!({"error":e})).into(),
-            })
+            record(&db, &grant, tool.name, Outcome::Success, start);
+            if name == "read_attachment" && value["offset"] == 0 && value["next_offset"].is_null() {
+                return Ok(attachment_result(value).into());
+            }
+            Ok(CallToolResult::structured(value).into())
         })
         .await
         .map_err(|_| ErrorData::internal_error("Tool execution failed", None))?
