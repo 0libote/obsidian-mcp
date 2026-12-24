@@ -902,7 +902,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "get_recent_changes",
-        description: "Return indexed note events after since. Pass the returned cursor as since to continue.",
+        description: "Return indexed note events after since. When both paths are visible, move_note pairs created (moved_from) and deleted (moved_to) events with a shared move_id. Pass the returned cursor as since to continue.",
         properties: || json!({"since":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
         required: Some(&[]),
     },
@@ -1830,6 +1830,67 @@ mod tests {
         );
         assert_eq!(call("search_notes", json!({"query":"changed"}))["count"], 0);
         assert_eq!(fs::read_to_string(tmp.root.join(path)).unwrap(), marked);
+    }
+
+    #[test]
+    fn move_details_require_both_paths_and_an_explicit_move() {
+        let (db, tmp) = setup();
+        let root = &tmp.root;
+        let from = "Work/A.md";
+        let to = "Work2/B.md";
+        fs::create_dir(root.join("Work")).unwrap();
+        fs::write(root.join(from), "same").unwrap();
+        reindex_root(&db, root).unwrap();
+        let recent = |folder, since| {
+            call_root(
+                &db,
+                root,
+                folder,
+                "get_recent_changes",
+                &json!({"since":since}),
+            )
+            .unwrap()
+        };
+        let before = history::cursor(&db, "").unwrap();
+        let args = json!({"path":from,"destination":to,"revision":revision(b"same")});
+        db.execute_batch("CREATE TRIGGER fail_move BEFORE DELETE ON notes BEGIN SELECT RAISE(ABORT,'failed'); END;").unwrap();
+        assert!(call_root(&db, root, "", "move_note", &args).is_err());
+        assert_eq!(recent("", before)["changes"], json!([]));
+        db.execute_batch("DROP TRIGGER fail_move").unwrap();
+        call_root(&db, root, "", "move_note", &args).unwrap();
+        let moved = recent("", before);
+        assert_eq!(moved["changes"][0]["moved_from"], from);
+        assert_eq!(moved["changes"][1]["moved_to"], to);
+        let unpaired = |event: &Value| {
+            ["move_id", "moved_from", "moved_to"]
+                .iter()
+                .all(|field| event.get(field).is_none())
+        };
+        for (folder, path) in [("Work", from), ("Work2", to)] {
+            let page = recent(folder, before);
+            let events = page["changes"].as_array().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["path"], path);
+            assert!(unpaired(&events[0]));
+        }
+
+        fs::rename(root.join(to), root.join(from)).unwrap();
+        sync_index(&db, root, Scan::Incremental).unwrap();
+        let synced = recent("", moved["cursor"].as_i64().unwrap());
+        let events = synced["changes"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(unpaired));
+
+        // Move back before the watcher sees the external rename.
+        fs::rename(root.join(from), root.join(to)).unwrap();
+        let back = json!({"path":to,"destination":from,"revision":revision(b"same")});
+        call_root(&db, root, "", "move_note", &back).unwrap();
+        let page = recent("", synced["cursor"].as_i64().unwrap());
+        let events = page["changes"].as_array().unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(events[..2].iter().all(unpaired));
+        assert_eq!(events[2]["moved_from"], to);
+        assert_eq!(events[3]["moved_to"], from);
     }
 
     #[test]
