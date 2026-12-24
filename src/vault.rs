@@ -930,7 +930,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "edit",
         name: "manage_frontmatter",
-        description: "Set YAML properties including tags, or remove named keys. Re-serializes the YAML header.",
+        description: "Set YAML properties including tags, or remove named keys. Preserves unrelated entries and rejects unsupported YAML layouts.",
         properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"set":{"type":"object"},"remove":{"type":"array","items":{"type":"string"}}}),
         required: Some(&["path", "revision"]),
     },
@@ -1362,6 +1362,47 @@ mod tests {
             call("get_backlinks", json!({"path":"Work/Sub/New Name.md"})).unwrap()["count"],
             1
         );
+    }
+
+    #[test]
+    fn frontmatter_edits_preserve_unrelated_bytes_and_require_current_revision() {
+        let (db, tmp) = setup();
+        let path = tmp.root.join("A.md");
+        let edit = |rev: &str, set: Value| {
+            call_root(
+                &db,
+                &tmp.root,
+                "",
+                "manage_frontmatter",
+                &json!({"path":"A.md", "revision":rev, "set":set, "remove":["old"]}),
+            )
+        };
+        let original = concat!(
+            "---  \r\n# Notes\r\ntitle:   '007'  # keep\r\n\r\ntags: [one, two]\r\n",
+            "# Next\r\nmeta:\r\n  author: \"Zoë\"\r\nold: true\r\n",
+            "summary: |-\r\n  tags: literal\r\n...\r\n# Body\n---\nno final newline"
+        );
+        fs::write(&path, original).unwrap();
+        let rev = revision(original.as_bytes());
+        let result = edit(&rev, json!({"tags":["new"]})).unwrap();
+        let expected = original
+            .replace("tags: [one, two]", "tags:\r\n- new")
+            .replace("old: true\r\n", "");
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(result["revision"], revision(expected.as_bytes()));
+        assert!(edit(&rev, json!({"title":"stale"})).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+
+        for yaml in [
+            "{title: a, old: true}",
+            "title: a\ntitle: b",
+            "title: &a hello\ncopy: *a",
+        ] {
+            let text = format!("---\n{yaml}\n---\nBody");
+            fs::write(&path, &text).unwrap();
+            assert!(edit(&revision(text.as_bytes()), json!({"title":"new"})).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
     }
 
     #[test]
