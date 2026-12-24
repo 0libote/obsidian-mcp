@@ -889,7 +889,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "read_multiple_notes",
-        description: "Read up to 50 notes together, up to 8 MiB total. Optional range applies to every note.",
+        description: "Read up to 50 notes (8 MiB total) in input order, each with its revision. A section or line range applies to all notes. One error fails the batch.",
         properties: || json!({"paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":50},"section":{"type":"string"},"include_heading":{"type":"boolean"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
         required: Some(&["paths"]),
     },
@@ -1016,7 +1016,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "read_note",
-        description: "Read a note, section body or inclusive 1-based lines. Revision covers the entire note.",
+        description: "Read a note, section body or inclusive 1-based lines. Revision covers the entire note. For multiple paths with the same options, prefer read_multiple_notes.",
         properties: || json!({"path":{"type":"string"},"section":{"type":"string"},"include_heading":{"type":"boolean"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}}),
         required: Some(&["path"]),
     },
