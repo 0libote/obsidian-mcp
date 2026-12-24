@@ -937,8 +937,8 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "manage_tasks",
-        description: "Find checkboxes by folder, path or completed status. Writes need path and revision. Add with text, complete by line, update by line with text or completed.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"action":{"type":"string","enum":["find","add","complete","update"]},"folder":{"type":"string"},"line":{"type":"integer","minimum":1},"text":{"type":"string"},"completed":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+        description: "Find checkboxes by folder, path or completed status. Writes need path and revision. Add with text. Complete or update using either line or a unique block_id from find (without ^). Update accepts text and/or completed and preserves the selected ID.",
+        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"action":{"type":"string","enum":["find","add","complete","update"]},"folder":{"type":"string"},"line":{"type":"integer","minimum":1},"block_id":{"type":"string","pattern":"^[A-Za-z0-9-]+$"},"text":{"type":"string"},"completed":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
         required: Some(&["action"]),
     },
     ToolSpec {

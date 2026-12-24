@@ -43,6 +43,26 @@ def rpc(key, method, params, status=200):
                         "params": params}, key, status)
 
 
+def exercise_task_ids(tool, fails):
+    path = "Work/Files/Tasks.md"
+    first = "- [ ] draft ^draft-1"
+    second = "- [ ] draft ^draft-2"
+    tagged = tool("create_note", path=path, content=first + "\n" + second)
+    target, _ = tool("manage_tasks", action="find", path=path)["tasks"]
+    assert target["block_id"] == "draft-1" and target["text"] == "draft ^draft-1"
+    reordered = "# Today\n" + second + "\n- [ ] inserted\n- [ ] edited ^draft-1"
+    moved = tool("edit_note", path=path, revision=tagged["revision"], content=reordered)
+    selector = dict(path=path, block_id=target["block_id"])
+    fails("manage_tasks", "revision_mismatch", action="complete", revision=target["revision"], **selector)
+    fails("manage_tasks", "invalid_arguments", action="complete", revision=moved["revision"], line=2, **selector)
+    renamed = tool("manage_tasks", action="update", revision=moved["revision"], text="ready", **selector)
+    checked = tool("manage_tasks", action="complete", revision=renamed["revision"], **selector)
+    assert tool("read_note", path=path)["content"] == reordered.replace("[ ] edited", "[x] ready")
+    duplicate = tool("edit_note", path=path, revision=checked["revision"], content=reordered + "\n" + first)
+    fails("manage_tasks", "invalid_arguments", action="complete", revision=duplicate["revision"], **selector)
+    assert tool("read_note", path=path)["revision"] == duplicate["revision"]
+
+
 def exercise(root):
     owner = (root / "owner").read_text().strip()
     assert call("/api/setup") == {"configured": False, "claimed": False}
@@ -344,6 +364,7 @@ def simulate_sync(root):
     patch["arguments"].update(operation="replace",old_text="new",new_text="old")
     assert "error" in rpc(append,"tools/call",patch)
     assert tool("read_note", path=path)["content"].endswith("!")
+    exercise_task_ids(tool, fails)
     before_move = tool("get_vault_info")["cursor"]
     move = {"name": "move_note", "arguments": {"path": "Work/Draft.md", "destination": "Work/Final.md",
             "revision": result["result"]["structuredContent"]["revision"]}}
