@@ -7,6 +7,7 @@ edition = "2024"
 argon2 = "0.5"
 base64 = "0.22.1"
 axum = "0.8.9"
+http-body = "1"
 notify = "9.0.1"
 oauth2 = { version = "5.0.0", default-features = false }
 percent-encoding = "2.3.2"

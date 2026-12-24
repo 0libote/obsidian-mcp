@@ -80,6 +80,16 @@ def exercise(root):
     assert {"read_note", "find_related_notes", "get_vault_overview"} <= names
     overview = rpc(key, "tools/call", {"name":"get_vault_overview"})["result"]["structuredContent"]
     assert overview["notes"] == 1 and "Private" not in str(overview)
+    timings = call("/api/status", opener=web)["mcpHttp"]
+    assert [t["status"] for t in timings] == [401, 200, 200, 200], timings
+    for i, sample in enumerate(timings):
+        assert sample["outcome"] == "complete"
+        assert 0 <= sample["responseReadyUs"] <= sample["totalUs"]
+        phases = [sample[k] for k in ("preHandlerUs", "handlerUs", "transportUs")]
+        if i < 2:  # Unauthenticated request and initialize.
+            assert phases == [None] * 3
+        else:
+            assert 0 <= sample["totalUs"] - sum(phases) <= 2
     assert "error" in rpc(key,"tools/call",{"name":"index_vault"})
     assert {"list_files","read_attachment","get_backlinks","get_vault_info","get_note_history","manage_tasks"} <= names
     assert not names.intersection({"list_notes","list_folders","list_attachments","search_by_tag","append_note"})

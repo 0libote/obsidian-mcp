@@ -2,6 +2,7 @@ mod auth;
 mod headless;
 mod mcp;
 mod owner;
+mod timing;
 use headless as sync;
 mod vault;
 
@@ -26,6 +27,7 @@ use tower_http::services::{ServeDir, ServeFile};
 #[derive(Clone)]
 struct App {
     origin: String,
+    timings: timing::History,
     db: Arc<Mutex<Connection>>,
     setup: Arc<tokio::sync::Mutex<()>>,
 }
@@ -145,7 +147,8 @@ fn status(app: &App, db: &Connection) -> rusqlite::Result<V> {
         "semantic":vault::semantic::status(db,""),
         "grants":grants,
         "events":events,
-        "usage":mcp::usage(db)?
+        "usage":mcp::usage(db)?,
+        "mcpHttp":app.timings.recent()
     }))
 }
 
@@ -201,6 +204,7 @@ async fn main() {
     sync::start();
     let app = App {
         origin: origin.clone(),
+        timings: Default::default(),
         db,
         setup: Default::default(),
     };
@@ -223,6 +227,7 @@ async fn main() {
         .route_service("/authorize", ServeFile::new(format!("{web}/index.html")))
         .fallback_service(ServeDir::new(web))
         .layer(axum::middleware::from_fn_with_state(app.clone(), secure))
+        .layer(axum::middleware::from_fn_with_state(app.timings.clone(), timing::track))
         .with_state(app);
     axum::serve(
         tokio::net::TcpListener::bind(
