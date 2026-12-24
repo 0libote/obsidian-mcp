@@ -402,7 +402,8 @@ pub(super) fn overview(db: &Connection, scope: &str, args: &Args) -> Result<Valu
         .map(|(path, notes)| json!({"path":path,"notes":notes}))
         .collect::<Vec<_>>();
     Ok(json!({
-        "folder":folder,"notes":notes,"folder_count":folder_count,"folders":folders,
+        "folder":folder,"notes":notes,"folder_count":folder_count,
+        "folders_with_indexed_notes":folder_count,"folders":folders,
         "important_notes":important.into_iter().map(|(_,_,p)|p).collect::<Vec<_>>(),
         "recent_changes":recent,"semantic_status":semantic::status(db,folder)
     }))

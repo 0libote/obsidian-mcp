@@ -965,7 +965,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "get_vault_info",
-        description: "Count scoped notes, folders and attachments, report semantic index coverage and model readiness, and list available tools.",
+        description: "Count scoped notes, attachments and all visible subfolders, including empty and attachment-only folders. Report semantic index coverage, model readiness and available tools.",
         properties: || json!({"path":{"type":"string","description":"Optional folder within scope."}}),
         required: Some(&[]),
     },
@@ -1008,7 +1008,7 @@ pub static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         permission: "read",
         name: "get_vault_overview",
-        description: "Scoped folder and note counts, starting points and recent changes.",
+        description: "Summarize indexed Markdown, starting notes and recent changes. folders_with_indexed_notes (alias folder_count) counts subfolders with indexed notes at any depth. Use get_vault_info for all visible subfolders.",
         properties: || json!({"folder":{"type":"string"}}),
         required: Some(&[]),
     },
