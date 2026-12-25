@@ -17,7 +17,7 @@ pub(super) fn schema() -> Value {
         "type":"object","additionalProperties":false,"required":["action","path"],
         "properties":{
             "action":{"type":"string","enum":["create","edit","delete"]},
-            "path":{"type":"string"},"revision":{"type":"string"},"content":{"type":"string"}
+            "path":{"type":"string"},"revision":current_revision(),"content":{"type":"string"}
         }
     }}})
 }
