@@ -73,6 +73,13 @@ impl std::fmt::Display for Outcome {
 // Vault errors can include caller input. Only fixed labels may reach the audit log.
 fn vault_failure(error: &str) -> &'static str {
     match error {
+        "unknown cursor" => "invalid_cursor",
+        "section not found" => "section_not_found",
+        "ambiguous heading" => "ambiguous_heading",
+        "invalid line range"
+        | "expected positive integer start_line"
+        | "expected positive integer end_line" => "invalid_line_range",
+        "note is not valid UTF-8" => "invalid_encoding",
         "folder is not empty" => "not_empty",
         "invalid base64 data" => "invalid_base64",
         "note already exists" | "destination already exists" => "already_exists",
@@ -85,6 +92,11 @@ fn vault_failure(error: &str) -> &'static str {
         | "use manage_bases for .base files only"
         | "destination contains unsupported link characters"
         | "destination is inside source"
+        | "folder must not be empty"
+        | "folder contains invalid characters"
+        | "folder must not start or end with a slash"
+        | "folder contains a disallowed path segment"
+        | "invalid relative path"
         | "path must not be empty"
         | "path contains invalid characters"
         | "path must not start or end with a slash"
@@ -98,7 +110,9 @@ fn vault_failure(error: &str) -> &'static str {
         | "not a directory"
         | "path escapes the vault"
         | "symlinks are not allowed in the vault" => "invalid_path",
-        "invalid patch operation"
+        "empty heading"
+        | "choose a section or line range"
+        | "invalid patch operation"
         | "expected 1–20 operations"
         | "expected 1–50 paths"
         | "expected block_id string"
@@ -341,7 +355,15 @@ impl ServerHandler for Client {
                 return Err(denied());
             };
             let failure = |db: &Connection, grant: &Grant, code, mut payload: V| {
-                record(db, grant, tool.name, Outcome::Failed(code), start);
+                let reason = if code == "revision_mismatch"
+                    && !matches!(name, "write_multiple_notes" | "move_note" | "manage_bases")
+                    && let (Some(path), Some(revision)) = (args["path"].as_str(), args["revision"].as_str())
+                {
+                    vault::revision_diagnostic(db, path, revision)
+                } else {
+                    code
+                };
+                record(db, grant, tool.name, Outcome::Failed(reason), start);
                 payload["code"] = json!(code);
                 Ok(CallToolResult::structured_error(payload).into())
             };

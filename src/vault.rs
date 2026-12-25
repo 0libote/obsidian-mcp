@@ -671,6 +671,27 @@ fn write_note(
     })
 }
 
+pub fn revision_diagnostic(db: &Connection, path: &str, expected: &str) -> &'static str {
+    if expected.len() != 64
+        || !expected
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return "revision_malformed";
+    }
+    match db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE path=?1 AND hash=?2),
+                EXISTS(SELECT 1 FROM changes WHERE path=?1 AND (hash=?2 OR previous=?2))",
+        params![path, expected],
+        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+    ) {
+        Ok((true, _)) => "revision_matches_index",
+        Ok((false, true)) => "revision_stale",
+        Ok((false, false)) => "revision_unrecognized",
+        Err(_) => "revision_mismatch",
+    }
+}
+
 fn verify_revision(
     root: &Path,
     path: &str,
@@ -681,7 +702,7 @@ fn verify_revision(
     let content = String::from_utf8(bytes).map_err(|_| "note is not valid UTF-8".to_string())?;
     if rev != expected {
         return Err(format!(
-            "revision mismatch: expected {expected}, current revision is {rev}"
+            "revision mismatch: expected {expected}, current revision is {rev}. Read the note again and reconcile changes before retrying."
         ));
     }
     Ok((full, content, rev))
@@ -853,6 +874,10 @@ impl ToolSpec {
     }
 }
 
+fn current_revision() -> Value {
+    json!({"type":"string","description":"Copy the exact revision from the latest read or write for this path. After each write use its returned revision. On conflict re-read and reconcile before retrying."})
+}
+
 fn page() -> Value {
     json!({"after":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":200}})
 }
@@ -924,28 +949,28 @@ pub static TOOLS: &[ToolSpec] = &[
         permission: "edit",
         name: "edit_section",
         description: "Replace the body beneath a unique heading, including nested sections.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"section":{"type":"string"},"content":{"type":"string"}}),
+        properties: || json!({"path":{"type":"string"},"revision":current_revision(),"section":{"type":"string"},"content":{"type":"string"}}),
         required: Some(&["path", "revision", "section", "content"]),
     },
     ToolSpec {
         permission: "edit",
         name: "manage_frontmatter",
         description: "Set YAML properties including tags, or remove named keys. Preserves unrelated entries and rejects unsupported YAML layouts.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"set":{"type":"object"},"remove":{"type":"array","items":{"type":"string"}}}),
+        properties: || json!({"path":{"type":"string"},"revision":current_revision(),"set":{"type":"object"},"remove":{"type":"array","items":{"type":"string"}}}),
         required: Some(&["path", "revision"]),
     },
     ToolSpec {
         permission: "read",
         name: "manage_tasks",
         description: "Find checkboxes by folder, path or completed status. Writes need path and revision. Add with text. Complete or update using either line or a unique block_id from find (without ^). Update accepts text and/or completed and preserves the selected ID.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"action":{"type":"string","enum":["find","add","complete","update"]},"folder":{"type":"string"},"line":{"type":"integer","minimum":1},"block_id":{"type":"string","pattern":"^[A-Za-z0-9-]+$"},"text":{"type":"string"},"completed":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+        properties: || json!({"path":{"type":"string"},"revision":current_revision(),"action":{"type":"string","enum":["find","add","complete","update"]},"folder":{"type":"string"},"line":{"type":"integer","minimum":1},"block_id":{"type":"string","pattern":"^[A-Za-z0-9-]+$"},"text":{"type":"string"},"completed":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
         required: Some(&["action"]),
     },
     ToolSpec {
         permission: "read",
         name: "manage_bases",
         description: "Read a .base file, create from YAML content, or update with content and current revision.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"action":{"type":"string","enum":["read","create","update"]},"content":{"type":"string"}}),
+        properties: || json!({"path":{"type":"string"},"revision":current_revision(),"action":{"type":"string","enum":["read","create","update"]},"content":{"type":"string"}}),
         required: Some(&["path", "action"]),
     },
     ToolSpec {
@@ -995,14 +1020,14 @@ pub static TOOLS: &[ToolSpec] = &[
         permission: "edit",
         name: "patch_note",
         description: "Replace unique literal old_text with new_text or apply ordered replacements atomically. For append use operation=append and content.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"operation":{"type":"string","enum":["replace","append"]},"old_text":{"type":"string"},"new_text":{"type":"string"},"content":{"type":"string"},"replacements":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}}),
+        properties: || json!({"path":{"type":"string"},"revision":current_revision(),"operation":{"type":"string","enum":["replace","append"]},"old_text":{"type":"string"},"new_text":{"type":"string"},"content":{"type":"string"},"replacements":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"],"additionalProperties":false}}}),
         required: Some(&["path", "revision"]),
     },
     ToolSpec {
         permission: "edit",
         name: "move_note",
         description: "Preview affected notes with preview=true or move and update scoped links.",
-        properties: || json!({"path":{"type":"string"},"revision":{"type":"string"},"destination":{"type":"string"},"preview":{"type":"boolean"}}),
+        properties: || json!({"path":{"type":"string"},"revision":current_revision(),"destination":{"type":"string"},"preview":{"type":"boolean"}}),
         required: Some(&["path", "revision", "destination"]),
     },
     ToolSpec {
@@ -1079,10 +1104,7 @@ pub static TOOLS: &[ToolSpec] = &[
                     "type": "string",
                     "description": "New Markdown content."
                 },
-                "revision": {
-                    "type": "string",
-                    "description": "Current revision returned by read/list."
-                }
+                "revision": current_revision()
             })
         },
         required: Some(&["path", "content", "revision"]),
@@ -1101,10 +1123,7 @@ pub static TOOLS: &[ToolSpec] = &[
                     "type": "string",
                     "description": "Markdown content to append."
                 },
-                "revision": {
-                    "type": "string",
-                    "description": "Current revision returned by read/list."
-                }
+                "revision": current_revision()
             })
         },
         required: Some(&["path", "content", "revision"]),
@@ -1126,10 +1145,7 @@ pub static TOOLS: &[ToolSpec] = &[
                     "type": "string",
                     "description": "Vault-relative path to a .md note within scope."
                 },
-                "revision": {
-                    "type": "string",
-                    "description": "Current revision returned by read/list."
-                }
+                "revision": current_revision()
             })
         },
         required: Some(&["path", "revision"]),
@@ -1403,6 +1419,35 @@ mod tests {
             assert!(edit(&revision(text.as_bytes()), json!({"title":"new"})).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn revision_diagnostics_distinguish_index_lag_from_old_and_unknown_revisions() {
+        let (db, tmp) = setup();
+        let path = "A.md";
+        let old = revision(b"old");
+        let diagnostic = |rev: &str| revision_diagnostic(&db, path, rev);
+        assert_eq!(diagnostic("short"), "revision_malformed");
+        fs::write(tmp.root.join(path), "old").unwrap();
+        index_written_file(&db, &tmp.root, path, "old").unwrap();
+        fs::write(tmp.root.join(path), "new").unwrap();
+        assert!(verify_revision(&tmp.root, path, "", &old).is_err());
+        assert_eq!(diagnostic(&old), "revision_matches_index");
+        let fresh = call_root(
+            &db,
+            &tmp.root,
+            "",
+            "read_multiple_notes",
+            &json!({"paths":[path]}),
+        )
+        .unwrap();
+        assert_eq!(fresh["notes"][0]["revision"], revision(b"new"));
+        index_written_file(&db, &tmp.root, path, "new").unwrap();
+        assert_eq!(diagnostic(&old), "revision_stale");
+        assert_eq!(
+            revision_diagnostic(&db, "B.md", &old),
+            "revision_unrecognized"
+        );
     }
 
     #[test]

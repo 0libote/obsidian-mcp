@@ -342,6 +342,14 @@ def simulate_sync(root):
     assert tool("read_note", path=path, start_line=2, end_line=2)["content"] == "- [ ] draft\n"
     assert len(tool("read_multiple_notes", paths=[path, "Work/Draft.md"])["notes"]) == 2
     fails("read_multiple_notes", "outside_scope", paths=[path, "Private.md"])
+    fails("list_files", "invalid_cursor", after="Work/private-cursor")
+    fails("list_files", "invalid_path", folder="Work/")
+    fails("read_multiple_notes", "section_not_found", paths=[path], section="private-section")
+    fails("read_multiple_notes", "invalid_line_range", paths=[path], end_line=100)
+    events = str(call("/api/status", opener=web)["events"])
+    for reason in ["invalid_cursor", "invalid_path", "section_not_found", "invalid_line_range"]:
+        assert f"failed ({reason})" in events
+    assert "private-cursor" not in events and "private-section" not in events
     links = tool("get_outgoing_links", path=path)["links"]
     assert [link["broken"] for link in links] == [False, True, False], links
     task, = tool("manage_tasks", action="find", folder="Work/Files")["tasks"]
@@ -353,6 +361,14 @@ def simulate_sync(root):
     assert tool("read_note", path=path)["revision"] == section["revision"]
     replacements[1]["old_text"] = "beta"
     changed = tool("patch_note", path=path, revision=section["revision"], replacements=replacements, return_content=True)
+    for rev, reason in [(section["revision"], "revision_stale"), ("private-token", "revision_malformed"),
+                        ("0" * 64, "revision_unrecognized")]:
+        error = fails("patch_note", "revision_mismatch", path=path, revision=rev, old_text="new", new_text="lost")
+        assert "Read the note again" in error
+        events = str(call("/api/status", opener=web)["events"])
+        assert f"patch_note · failed ({reason})" in events and rev not in events and path not in events
+    fresh, = tool("read_multiple_notes", paths=[path])["notes"]
+    assert fresh["revision"] == changed["revision"] and fresh["content"] == changed["content"]
     props = tool("manage_frontmatter", path=path, revision=changed["revision"], set={"tags":["team"],"published":True}, return_content=True)
     assert tool("read_note", path=path, section="Today")["content"] == "new more\n"
     assert tool("get_note_history", path=path, revision=note["revision"])["content"] == body
