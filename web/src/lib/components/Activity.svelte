@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { errorMessage, fetchActivity, isAuthError, saveRetention, type ActivityPage } from '../api';
+  import { errorMessage, fetchActivity, isAuthError, type ActivityPage } from '../api';
 
   let { onExpired }: { onExpired: () => void } = $props();
   let history = $state<ActivityPage>();
@@ -10,12 +10,11 @@
   let error = $state('');
   const last = $derived(history ? Math.max(0, Math.ceil(history.total / history.size) - 1) : 0);
 
-  async function load(page = 0, anchor?: number, retention?: number) {
+  async function load(page = 0, anchor?: number) {
     if (busy) return;
     busy = true;
     error = '';
     try {
-      if (retention) await saveRetention(retention);
       history = await fetchActivity(name, outcome, page, anchor);
     } catch (err) {
       if (isAuthError(err)) onExpired();
@@ -27,14 +26,6 @@
 
   function goTo(page: number) {
     if (history) void load(page, history.anchor);
-  }
-
-  function changeLimit(select: HTMLSelectElement) {
-    if (!history) return;
-    const limit = Number(select.value);
-    select.value = String(history.retention);
-    if (limit < history.retention && !confirm(`Keep only the newest ${limit.toLocaleString()} events across all connections? Older events will be permanently deleted.`)) return;
-    void load(0, undefined, limit);
   }
 
   onMount(() => { void load(); });
@@ -56,13 +47,6 @@
       <option value="ok">Successful</option>
       <option value="failed">Failed</option>
       <option value="denied">Denied</option>
-    </select>
-  </label>
-  <label>Keep across all connections
-    <select disabled={busy || !history} value={String(history?.retention)} onchange={(e) => changeLimit(e.currentTarget)}>
-      {#each [500, 1000, 5000, 10000, 50000] as limit}
-        <option value={String(limit)}>{limit.toLocaleString()} events</option>
-      {/each}
     </select>
   </label>
   <button disabled={busy} onclick={() => load()}>Refresh</button>

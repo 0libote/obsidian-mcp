@@ -218,7 +218,9 @@ def exercise(root):
     call("/api/retention", {"retention": 500}, status=401)
     call("/api/retention", {"retention": 499}, opener=web, status=400)
     history = call("/api/activity", {"name": "T3 remote", "outcome": "ok"}, opener=web)
-    assert history["retention"] == 10000
+    assert history["retention"] == call("/api/status", opener=web)["retention"] == 10000
+    call("/api/retention", {"retention": 5000}, opener=web)
+    assert call("/api/status", opener=web)["retention"] == 5000
     assert all(row["name"] == "T3 remote" for row in history["rows"])
     assert [r["event"] for r in history["rows"] if r["event"].startswith("OAuth")] == [
         "OAuth token refreshed", "OAuth sign-in"]

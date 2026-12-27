@@ -17,6 +17,7 @@ export interface Status {
   semantic: string;
   grants: Grant[];
   events: string[];
+  retention: number | null;
   usage: {
     operation: string;
     calls: number;
@@ -140,6 +141,7 @@ export async function fetchStatus(): Promise<Status> {
           }))
       : [],
     usage: Array.isArray(raw.usage) ? raw.usage : [],
+    retention: typeof raw.retention === 'number' ? raw.retention : null,
     events: Array.isArray(raw.events) ? raw.events.map(String) : [],
   };
 }

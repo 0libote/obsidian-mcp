@@ -81,6 +81,14 @@ pub fn set_retention(db: &Connection, input: &V) -> Result<V, String> {
     Ok(json!({}))
 }
 
+pub fn retention(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row(
+        "SELECT retention FROM activity_settings WHERE id=1",
+        [],
+        |row| row.get(0),
+    )
+}
+
 pub fn recent(db: &Connection) -> rusqlite::Result<Vec<String>> {
     db.prepare("SELECT time||' UTC  '||coalesce(name||' · ','')||event FROM activity ORDER BY id DESC LIMIT 40")?
         .query_map([], |r| r.get(0))?.collect()

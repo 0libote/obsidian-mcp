@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { errorMessage, isAuthError, reindexVault, revokeGrant, type Grant, type Status } from '../api';
+  import { errorMessage, isAuthError, reindexVault, revokeGrant, saveRetention, type Grant, type Status } from '../api';
   import Activity from './Activity.svelte';
   import CopyButton from './CopyButton.svelte';
   import GrantDialog from './GrantDialog.svelte';
@@ -45,6 +45,14 @@
     } finally {
       busy = '';
     }
+  }
+
+  function changeLimit(select: HTMLSelectElement) {
+    if (status.retention === null || busy) return;
+    const limit = Number(select.value);
+    select.value = String(status.retention);
+    if (limit < status.retention && !confirm(`Keep only the newest ${limit.toLocaleString()} events across all connections? Older events will be permanently deleted.`)) return;
+    void run('retention', () => saveRetention(limit));
   }
 
   function revoke(grant: Grant) {
@@ -123,8 +131,19 @@
         <h2>Recent activity</h2>
         <button class="quiet" aria-expanded={expanded} onclick={() => expanded = !expanded}>{expanded ? 'Show less' : 'View history'}</button>
       </div>
+      <label class="retention">
+        <span>Activity retention<small>Across all connections</small></span>
+        <select disabled={!!busy || status.retention === null} value={String(status.retention)} onchange={(e) => changeLimit(e.currentTarget)}>
+          {#if status.retention === null}<option value="null">Unavailable</option>{/if}
+          {#each [500, 1000, 5000, 10000, 50000] as limit}
+            <option value={String(limit)}>{limit.toLocaleString()} events</option>
+          {/each}
+        </select>
+      </label>
       {#if expanded}
-        <Activity {onExpired} />
+        {#key status.retention}
+          <Activity {onExpired} />
+        {/key}
       {:else}
         {#each status.events.slice(0, 5) as event}
           <div class="event">
@@ -183,11 +202,12 @@
   h1 { display: flex; }
   main { padding: 12px 0 60px; }
   section { margin-top: 36px; }
-  .bar, dd, button { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .bar, dd, button, .retention { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   section .bar { border-bottom: 1px solid #404145; padding-bottom: 10px; }
   dl, dd { margin: 0; }
   .row, .grant, .event { display: grid; align-items: center; gap: 16px; grid-template-columns: 180px minmax(0,1fr); }
-  .row, .grant, .event, p { padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .retention { flex-wrap: wrap; }
+  .row, .grant, .event, .retention, p { padding: 14px 0; border-bottom: 1px solid var(--line); }
   dt, p, time, small { color: var(--muted); }
   time { font-size: 13px; font-variant-numeric: tabular-nums; }
   small { display: block; margin-top: 3px; font-size: 13px; }
@@ -202,7 +222,8 @@
   th:first-child { text-align: left; padding-left: 0; }
   thead { color: var(--muted); font-size: 13px; }
   .issue, [role=alert] { color: #ffadad; }
-  button, .dashboard :global(.copy-btn) {
+  select { cursor: pointer; }
+  select, button, .dashboard :global(.copy-btn) {
     border: 1px solid #424349; background: #202124; color: inherit; box-shadow: none;
     border-radius: 6px; padding: 6px 11px; flex-shrink: 0; font-size: 13px; font-weight: 500;
     line-height: 1.45; height: auto; gap: 6px;
