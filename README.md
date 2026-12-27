@@ -15,6 +15,25 @@ Open [localhost:8731](http://localhost:8731). Enter the one-time setup key print
 
 The service binds to loopback by default. For remote use, put a trusted HTTPS reverse proxy or tunnel in front of it, preserve the public Host header and set `PUBLIC_URL=https://notes.example.org` in a local `.env` before starting. Never send owner or Sync credentials over unencrypted networks.
 
+## Docker updates
+
+To use published Linux amd64 images, set `OBSIDIAN_MCP_IMAGE` in the Compose project's `.env`. Leave it unset for the local build above.
+
+| Image | Update policy |
+| --- | --- |
+| `ghcr.io/0libote/obsidian-mcp:latest` | Follow stable releases |
+| `ghcr.io/0libote/obsidian-mcp:0.1.0` | Pin a published stable version, for example `0.1.0` |
+| `ghcr.io/0libote/obsidian-mcp:pre` | Follow every passing push to `main` |
+| `ghcr.io/0libote/obsidian-mcp:pre-<full-commit-sha>` | Pin a specific tested build |
+
+Run this on first startup and whenever you want to pull an update, including after changing channels. Keep the same Compose project and data volume.
+
+```sh
+docker compose up -d --pull always --no-build
+```
+
+Docker checks the registry digest when pulling. A running container stays on its current image until recreated. To see the exact commit running locally, use `docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$(docker compose ps -q obsidian-mcp)"`.
+
 ## Connect a vault
 
 Back up your vault first. [Obsidian Headless](https://obsidian.md/help/sync/headless) requires an active Sync subscription. Use a dedicated Docker volume. Sharing a directory with another sync process can cause conflicts.
@@ -24,7 +43,7 @@ Back up your vault first. [Obsidian Headless](https://obsidian.md/help/sync/head
 3. Keep pull-only mode for read-only access. Choose bidirectional sync during setup if clients will need to write. Configuration sync stays disabled.
 4. Check that the note count increases. Running means the sync process is alive. It does not guarantee that every remote change has arrived.
 
-Attachment sync defaults to off. To sync attachments, set `SYNC_ATTACHMENTS=true` in the Compose project's `.env` and run `docker compose up -d --build`. This applies to new and existing connections and enables all [Headless attachment categories](https://obsidian.md/help/sync/headless), including unsupported files. Check available disk space first. With sync off, attachment tools work on local files only. Disabling sync does not revoke access to files already stored locally.
+Attachment sync defaults to off. To sync attachments, set `SYNC_ATTACHMENTS=true` in the Compose project's `.env` and run `docker compose up -d`. This applies to new and existing connections and enables all [Headless attachment categories](https://obsidian.md/help/sync/headless), including unsupported files. Check available disk space first. With sync off, attachment tools work on local files only. Disabling sync does not revoke access to files already stored locally.
 
 A connected installation is bound to one vault. To change vaults, use a new Compose project and volume so grants and notes never carry over. Obsidian credentials are passed through a local pipe to the official CLI. The CLI persists its own session and sync state.
 
@@ -122,7 +141,7 @@ Refresh the MCP connection after upgrading and remove any scheduled guide-genera
 - Check `/health` for HTTP availability. Inspect the owner dashboard for sync process status and the most recent tool activity. Use reindex to rebuild the local search index.
 - The Docker volume at `/data` holds decrypted notes, the index, grants, WebUI account, trash and Headless session state. Use encrypted host storage and restrict access to Docker. Sync is not a backup.
 - Stop the service with `docker compose stop` before taking a consistent volume snapshot. Restore the complete volume with the same image and owner UID 1000. Preserve a separate copy of newer notes before restoring.
-- Update with `git pull --ff-only` followed by `docker compose up -d --build`. Keep the volume. Removing it loses local state.
+- For [published images](#docker-updates), pull the selected channel. For local builds, update with `git pull --ff-only` followed by `docker compose up -d --build`. Keep the volume. Removing it loses local state.
 - Save your WebUI credentials in a password manager. Replacing the setup key file cannot reset an existing account.
 
 ## MCP usage
@@ -152,7 +171,17 @@ For HTTP diagnostics, the signed-in owner's `GET /api/status` response includes 
 
 ## Development
 
-GitHub Actions runs the server and dashboard checks below on pull requests and pushes to `main`. Real-model inference and the Docker-based Headless test are separate local checks.
+GitHub Actions runs the server and dashboard checks below on pull requests and pushes to `main`. On a passing push it also builds the image, tests the packaged Headless CLI and publishes to GHCR. Real-model inference remains a separate local check.
+
+### Publishing stable
+
+After the desired `main` commit reaches `pre`, open **Actions → CI → Run workflow** on `main`. Leave the version blank for the initial Cargo version and subsequent patch bumps, or enter a higher version such as `1.0.0`. The workflow refuses to promote an untested commit. It creates the Git tag, points the numbered Docker tag and `latest` at the tested image, and publishes a GitHub Release with generated notes. The image keeps its original build labels.
+
+Rerun a failed job to retry. Each passing push also checks the highest stable Git tag and recreates missing Docker tags and the GitHub Release if publication stopped after tagging. Keep the commit images in GHCR. The workflow uses the repository token. For anonymous pulls, make the GHCR package public after its first publication.
+
+### Local checks
+
+Run `python3 -B tests/release.py` to test release ordering and recovery without publishing.
 
 Use Rust 1.98, Bun 1.5 and Linux. The production image installs Node 24 for the official CLI. Local tests use a simulated Sync process and temporary data. Leave port 8731 free.
 

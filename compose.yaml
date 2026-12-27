@@ -1,7 +1,7 @@
 services:
   obsidian-mcp:
     build: .
-    image: obsidian-mcp:local
+    image: ${OBSIDIAN_MCP_IMAGE:-obsidian-mcp:local}
     restart: unless-stopped
     init: true
     ports:
