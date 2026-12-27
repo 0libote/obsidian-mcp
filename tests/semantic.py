@@ -99,7 +99,7 @@ for line in sys.stdin:
     sys.stdout.flush()
 """)
     encoder.chmod(0o700)
-    with server(root, str(root), OBSIDIAN_PYTHON=str(encoder)):
+    with server(root, str(root), OBSIDIAN_EMBED_WORKER=str(encoder)):
         call("/api/claim", {"key": (root / "owner").read_text().strip(),
                             "username": "tester", "password": "x"}, opener=web)
         key = call("/api/grants", {"name": "test", "folder": "FTL",
