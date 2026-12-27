@@ -23,6 +23,7 @@ ENV ORT_DYLIB_PATH=/app/libonnxruntime.so.1
 ARG MINILM=https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41
 ADD --chmod=0444 --checksum=sha256:6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452 ${MINILM}/onnx/model.onnx /app/minilm/model.onnx
 ADD --chmod=0444 --checksum=sha256:be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037 ${MINILM}/tokenizer.json /app/minilm/tokenizer.json
+RUN chmod 0555 /app/minilm
 WORKDIR /data
 ENV HOME=/data
 USER node

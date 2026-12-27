@@ -108,6 +108,12 @@ jobs:
       - name: Test packaged Headless CLI
         if: github.event_name == 'push'
         run: python3 tests/headless.py
+      - name: Test packaged semantic search
+        if: github.event_name == 'push'
+        run: |
+          bytes=$(echo '"ready"' | docker run --rm -i --read-only --network none \
+            --entrypoint /app/obsidian-embed obsidian-mcp:local /app/minilm | wc -c)
+          test "$bytes" -eq 1536
       - name: Publish and reconcile channels
         env:
           GH_TOKEN: ${{ github.token }}
