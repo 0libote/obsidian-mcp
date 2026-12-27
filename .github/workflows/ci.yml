@@ -78,7 +78,7 @@ jobs:
       group: publish-images
       queue: max
     env:
-      IMAGE: ghcr.io/${{ github.repository }}
+      IMAGE: ghcr.io/${{ github.repository }}/server
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,19 +113,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ github.event.release.tag_name || inputs.version }}
         run: python3 scripts/publish.py
-      - name: Diagnose GHCR access on failure
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          repo="${GITHUB_REPOSITORY,,}"
-          for path in "$repo" "$repo/server"; do
-            echo "Checking ghcr.io/$path"
-            token=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" "https://ghcr.io/token?service=ghcr.io&scope=repository:$path:pull,push" | jq -er .token)
-            echo "::add-mask::$token"
-            curl -sS -H "Authorization: Bearer $token" "https://ghcr.io/v2/$path/manifests/pre" -w '\nHTTP %{http_code}\n' | jq -R 'fromjson? | .errors // empty' || true
-            curl -sS -o /dev/null -H "Authorization: Bearer $token" "https://ghcr.io/v2/$path/manifests/pre" -w 'Manifest status %{http_code}\n'
-          done
       - name: Verify published image
         if: github.event_name == 'push'
         run: |

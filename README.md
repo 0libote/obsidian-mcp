@@ -21,10 +21,10 @@ To use published Linux amd64 images, set `OBSIDIAN_MCP_IMAGE` in the Compose pro
 
 | Image | Update policy |
 | --- | --- |
-| `ghcr.io/0libote/obsidian-mcp:latest` | Follow stable releases |
-| `ghcr.io/0libote/obsidian-mcp:0.1.0` | Pin a published stable version, for example `0.1.0` |
-| `ghcr.io/0libote/obsidian-mcp:pre` | Follow every passing push to `main` |
-| `ghcr.io/0libote/obsidian-mcp:pre-<full-commit-sha>` | Pin a specific tested build |
+| `ghcr.io/0libote/obsidian-mcp/server:latest` | Follow stable releases |
+| `ghcr.io/0libote/obsidian-mcp/server:0.1.0` | Pin a published stable version, for example `0.1.0` |
+| `ghcr.io/0libote/obsidian-mcp/server:pre` | Follow every passing push to `main` |
+| `ghcr.io/0libote/obsidian-mcp/server:pre-<full-commit-sha>` | Pin a specific tested build |
 
 Run this on first startup and whenever you want to pull an update, including after changing channels. Keep the same Compose project and data volume.
 
@@ -180,7 +180,7 @@ Wait for the desired commit on `main` to pass CI and publish its `pre-<commit>` 
 - In **Releases → Draft a new release**, select that commit, create a tag such as `v1.2.3` or `1.2.3` and publish the release. The workflow keeps your notes. Drafts, Git tags alone and releases marked as prereleases do not promote an image.
 - In **Actions → CI → Run workflow**, select `main`. Leave the version blank for the initial Cargo version and subsequent patch bumps, or enter a higher version such as `1.0.0`. This creates a GitHub Release with generated notes.
 
-Both routes publish `ghcr.io/0libote/obsidian-mcp:1.2.3` for version `1.2.3`. The stable image inherits the tested files and commit label and sets `org.opencontainers.image.version` to `1.2.3`. The highest published stable version gets `latest`. The `pre` channel stays independent.
+Both routes publish `ghcr.io/0libote/obsidian-mcp/server:1.2.3` for version `1.2.3`. The stable image inherits the tested files and commit label and sets `org.opencontainers.image.version` to `1.2.3`. The highest published stable version gets `latest`. The `pre` channel stays independent.
 
 Rerun a failed job to retry. Each passing push also repairs missing Docker tags for the highest published stable release. Keep the commit images in GHCR. The workflow uses the repository token. For anonymous pulls, make the GHCR package public after its first publication.
 
