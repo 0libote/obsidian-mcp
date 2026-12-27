@@ -72,6 +72,56 @@ def publish_pre(image, sha):
     alias(source, f"{image}:pre", expected, forward_only=True)
 
 
+def update_prerelease(image, sha):
+    if build(f"{image}:pre") != (sha, f"pre-{sha}"):
+        return
+    state = run(
+        "gh",
+        "api",
+        "repos/{owner}/{repo}/releases",
+        "--paginate",
+        "--jq",
+        '.[] | select(.tag_name == "pre") | if .prerelease and (.draft | not) then "published" else "reserved" end',
+    )
+    if state == "reserved":
+        raise ValueError("The pre release is a draft or stable release")
+    if run("git", "tag", "--list", "pre"):
+        current = run("git", "rev-list", "-1", "refs/tags/pre")
+        if current != sha:
+            if run("git", "merge-base", current, sha) != current:
+                raise ValueError("Refusing to move the pre tag backwards")
+            run(
+                "gh",
+                "api",
+                "--method",
+                "PATCH",
+                "repos/{owner}/{repo}/git/refs/tags/pre",
+                "-f",
+                f"sha={sha}",
+                "-F",
+                "force=true",
+            )
+    notes = (
+        "Tracks the latest passing build of `main`. This channel updates on every successful push.\n\n"
+        f"```sh\ndocker pull {image}:pre\n```\n\n"
+        f"Pin this build with `{image}:pre-{sha}`.\n\n"
+        "[Latest stable release](https://github.com/0libote/obsidian-mcp/releases/latest)"
+    )
+    run(
+        "gh",
+        "release",
+        "edit" if state else "create",
+        "pre",
+        "--target",
+        sha,
+        "--prerelease",
+        "--title",
+        f"Pre-release · {sha[:7]}",
+        "--notes",
+        notes,
+    )
+
+
 def tested_image(image, sha):
     source = f"{image}:pre-{sha}"
     if build(source) != (sha, f"pre-{sha}"):
@@ -122,6 +172,7 @@ def stable_releases():
 def publish(image, sha, event, requested):
     if event == "push":
         publish_pre(image, sha)
+        update_prerelease(image, sha)
 
     releases = stable_releases()
     previous = max(releases, key=version, default=None)

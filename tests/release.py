@@ -27,6 +27,7 @@ class Releases(unittest.TestCase):
         self.images = {}
         self.labels = {}
         self.tags = {}
+        self.pre = None
         self.releases = set()
         self.enterContext(patch.object(publish, "build", self.lookup))
         self.enterContext(patch.object(publish, "run", self.query))
@@ -42,11 +43,30 @@ class Releases(unittest.TestCase):
             case "git", "tag", "--list", tag:
                 return tag if tag in self.tags else ""
             case "git", "rev-list", "-1", tag:
-                return self.tags[tag]
+                return self.tags[tag.removeprefix("refs/tags/")]
             case "git", "merge-base", a, b:
                 return min(a, b)
-            case "gh", "api", "repos/{owner}/{repo}/releases", *_:
+            case "gh", "api", "repos/{owner}/{repo}/releases", "--paginate", "--jq", query:
+                if '.tag_name == "pre"' in query:
+                    return "published" if self.pre else ""
                 return "\n".join(self.releases)
+            case (
+                "gh",
+                "api",
+                "--method",
+                "PATCH",
+                "repos/{owner}/{repo}/git/refs/tags/pre",
+                "-f",
+                sha,
+                *_,
+            ):
+                self.tags["pre"] = sha.removeprefix("sha=")
+            case "gh", "release", action, "pre", "--target", sha, *flags:
+                self.assertEqual(action, "edit" if self.pre else "create")
+                self.assertIn("--prerelease", flags)
+                self.assertIn(f"repo:pre-{sha}", flags[-1])
+                self.assertEqual(self.tags.setdefault("pre", sha), sha)
+                self.pre = sha
             case "gh", "release", "create", tag, "--target", sha, *_:
                 self.assertNotIn(tag, self.releases)
                 self.releases.add(tag)
@@ -83,7 +103,19 @@ class Releases(unittest.TestCase):
         self.push("a")
         self.push("b")
         self.assertEqual(self.images, {"repo:pre-a": "a", "repo:pre-b": "b", "repo:pre": "b"})
-        self.assertFalse(self.tags)
+        self.assertEqual(self.tags, {"pre": "b"})
+        self.assertEqual(self.pre, "b")
+
+    def test_update_and_repair_rolling_prerelease(self):
+        self.push("a")
+        self.stable("a", "0.1.0")
+        self.push("b")
+        self.assertEqual(self.pre, "b")
+        self.pre = None
+        self.push("b")
+        self.assertEqual(self.pre, "b")
+        self.assertEqual(self.tags, {"pre": "b", "v0.1.0": "a"})
+        self.assertEqual(self.lookup("repo:latest"), ("a", "0.1.0"))
 
     def test_promote_once_and_increment(self):
         self.push("a")
@@ -100,7 +132,7 @@ class Releases(unittest.TestCase):
         self.push("a")
         self.push("b")
         self.tags.update({"1.0.0": "a", "v1.1.0": "b"})
-        self.releases.update(self.tags)
+        self.releases.update(["1.0.0", "v1.1.0"])
         for tag in ["v1.1.0", "1.0.0", "v1.1.0"]:
             publish.publish("repo", self.tags[tag], "release", tag)
         self.assertEqual(self.lookup("repo:latest"), ("b", "1.1.0"))
@@ -135,7 +167,7 @@ class Releases(unittest.TestCase):
         for number in ["1.9.9", "2.0.0", "2.1", "v2.1.0", "2.01.0", "2.1.0-pre"]:
             with self.assertRaises(ValueError):
                 self.stable("c", number)
-        self.assertEqual(self.tags, {"v2.0.0": "a"})
+        self.assertEqual(self.tags, {"pre": "c", "v2.0.0": "a"})
 
     def test_never_overwrite_version(self):
         self.push("a")

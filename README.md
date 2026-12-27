@@ -17,6 +17,8 @@ The service binds to loopback by default. For remote use, put a trusted HTTPS re
 
 ## Docker updates
 
+[GitHub Releases](https://github.com/0libote/obsidian-mcp/releases) lists [the latest stable version](https://github.com/0libote/obsidian-mcp/releases/latest) and one [rolling prerelease](https://github.com/0libote/obsidian-mcp/releases/tag/pre). Each passing push updates the `pre` tag and its release notes with the new commit and pinned Docker image.
+
 To use published Linux amd64 images, set `OBSIDIAN_MCP_IMAGE` in the Compose project's `.env`. Leave it unset for the local build above.
 
 | Image | Update policy |
