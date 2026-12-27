@@ -104,11 +104,11 @@ fn grant_name(input: &V) -> Result<&str, String> {
 pub fn edit_grant(db: &Connection, input: &V) -> Result<V, String> {
     let (folder, permissions) = access(input)?;
     let id = field(input, "id");
-    let kind: String = db
+    let (kind, current): (String, String) = db
         .query_row(
-            "SELECT kind FROM grants WHERE id=? AND token IS NOT NULL",
+            "SELECT kind,name FROM grants WHERE id=? AND token IS NOT NULL",
             [id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| "Client access no longer exists")?;
     let name = if kind == "API key" {
@@ -121,7 +121,7 @@ pub fn edit_grant(db: &Connection, input: &V) -> Result<V, String> {
         params![name, folder, permissions, id],
     )
     .map_err(|_| "Cannot update access")?;
-    audit(db, "Client access updated");
+    activity::record(db, name.unwrap_or(&current), "ok", "Client access updated");
     Ok(json!({}))
 }
 pub fn grant(a: &App, db: &Connection, input: &V, oauth: bool) -> Result<V, String> {
@@ -135,7 +135,7 @@ pub fn grant(a: &App, db: &Connection, input: &V, oauth: bool) -> Result<V, Stri
             params![id, name, folder, permissions, hash(&key)],
         )
         .map_err(|_| "Cannot save key")?;
-        audit(db, "API key issued");
+        activity::record(db, name, "ok", "API key issued");
         return Ok(json!({"key":key}));
     }
     let mut q = Fields::new();
@@ -199,7 +199,7 @@ async fn token(State(a): State<App>, Form(q): Form<Fields>) -> Response {
     let refresh = secret();
     let client = value("client_id");
     let set = "UPDATE grants SET token=?1,refresh=?2,expires=unixepoch()+3600,refresh_until=unixepoch()+2592000,code=NULL WHERE client=?3 AND ";
-    let count = match value("grant_type") {
+    let name = match value("grant_type") {
         "authorization_code" => {
             let verifier = value("code_verifier");
             if !(43..=128).contains(&verifier.len())
@@ -212,8 +212,8 @@ async fn token(State(a): State<App>, Form(q): Form<Fields>) -> Response {
             let challenge = PkceCodeChallenge::from_code_verifier_sha256(&PkceCodeVerifier::new(
                 verifier.into(),
             ));
-            db.execute(
-                &format!("{set} code=?4 AND redirect=?5 AND challenge=?6 AND expires>unixepoch()"),
+            db.query_row(
+                &format!("{set} code=?4 AND redirect=?5 AND challenge=?6 AND expires>unixepoch() RETURNING name"),
                 params![
                     hash(&access),
                     hash(&refresh),
@@ -221,23 +221,29 @@ async fn token(State(a): State<App>, Form(q): Form<Fields>) -> Response {
                     hash(value("code")),
                     value("redirect_uri"),
                     challenge.as_str()
-                ],
+                ], |r| r.get::<_, String>(0),
             )
         }
-        "refresh_token" => db.execute(
-            &format!("{set} refresh=?4 AND refresh_until>unixepoch()"),
+        "refresh_token" => db.query_row(
+            &format!("{set} refresh=?4 AND refresh_until>unixepoch() RETURNING name"),
             params![
                 hash(&access),
                 hash(&refresh),
                 client,
                 hash(value("refresh_token"))
             ],
+            |r| r.get::<_, String>(0),
         ),
         _ => return invalid(),
     };
-    if count != Ok(1) {
+    let Ok(name) = name else {
         return invalid();
-    }
-    audit(&db, "OAuth token issued");
+    };
+    let event = if value("grant_type") == "refresh_token" {
+        "OAuth token refreshed"
+    } else {
+        "OAuth sign-in"
+    };
+    activity::record(&db, &name, "ok", event);
     Json(json!({"access_token":access,"refresh_token":refresh,"token_type":"Bearer","expires_in":3600,"scope":"mcp"})).into_response()
 }

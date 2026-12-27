@@ -190,6 +190,7 @@ def exercise(root):
     result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": "Private.md"}})
     assert "classified" not in str(result), result
     call("/api/revoke", {"id": grant["id"]}, opener=web)
+    call("/api/revoke", {"id": grant["id"]}, opener=web)
     rpc(key, "tools/list", {}, 401)
     redirect = "http://127.0.0.1:9090/callback"
     client = call("/register", {"redirect_uris": [redirect]}, status=201)["client_id"]
@@ -213,6 +214,21 @@ def exercise(root):
     rpc(rotated["access_token"], "tools/list", {})
     oauth = next(g for g in call("/api/status", opener=web)["grants"] if g["kind"] == "OAuth")
     assert oauth["name"] == "T3 remote"
+    call("/api/activity", {}, status=401)
+    call("/api/retention", {"retention": 500}, status=401)
+    call("/api/retention", {"retention": 499}, opener=web, status=400)
+    history = call("/api/activity", {"name": "T3 remote", "outcome": "ok"}, opener=web)
+    assert history["retention"] == 10000
+    assert all(row["name"] == "T3 remote" for row in history["rows"])
+    assert [r["event"] for r in history["rows"] if r["event"].startswith("OAuth")] == [
+        "OAuth token refreshed", "OAuth sign-in"]
+    assert all(secret not in str(history) for secret in [code, verifier, tokens["access_token"],
+                                                        rotated["refresh_token"]])
+    revoked = call("/api/activity", {"name": "edited"}, opener=web)
+    assert revoked["rows"][0]["event"] == "Access revoked"
+    assert sum(row["event"] == "Access revoked" for row in revoked["rows"]) == 1
+    denied = call("/api/activity", {"name": "edited", "outcome": "denied"}, opener=web)
+    assert denied["total"] and all(r["outcome"] == "denied" for r in denied["rows"])
     call("/api/edit", {"id": oauth["id"], "name": "oauth-edited", "folder": "Work",
                        "permissions": ["read"]}, opener=web)
     assert call("/api/status", opener=web)["grants"][0]["name"] == oauth["name"]

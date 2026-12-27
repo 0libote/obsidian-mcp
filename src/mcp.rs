@@ -162,13 +162,15 @@ fn record(
     {
         eprintln!("Failed to update MCP usage counters");
     }
-    audit(
+    activity::record(
         db,
-        &format!(
-            "{} · {operation} · {outcome} · {:.3} ms",
-            grant.name,
-            us as f64 / 1000.0
-        ),
+        &grant.name,
+        match outcome {
+            Outcome::Success => "ok",
+            Outcome::Denied => "denied",
+            Outcome::Failed(_) => "failed",
+        },
+        &format!("{operation} · {outcome} · {:.3} ms", us as f64 / 1000.0),
     );
 }
 

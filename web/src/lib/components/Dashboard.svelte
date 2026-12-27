@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { errorMessage, isAuthError, reindexVault, revokeGrant, type Grant, type Status } from '../api';
+  import Activity from './Activity.svelte';
   import CopyButton from './CopyButton.svelte';
   import GrantDialog from './GrantDialog.svelte';
   import Icon from './Icon.svelte';
@@ -120,18 +121,20 @@
     <section>
       <div class="bar">
         <h2>Recent activity</h2>
-        {#if status.events.length > 5}
-          <button class="quiet" onclick={() => expanded = !expanded}>{expanded ? 'Show less' : 'Show all'}</button>
-        {/if}
+        <button class="quiet" aria-expanded={expanded} onclick={() => expanded = !expanded}>{expanded ? 'Show less' : 'View history'}</button>
       </div>
-      {#each status.events.slice(0, expanded ? undefined : 5) as event}
-        <div class="event">
-          <time>{event.slice(0, 23)}</time>
-          <span>{event.slice(23).trim()}</span>
-        </div>
+      {#if expanded}
+        <Activity {onExpired} />
       {:else}
-        <p>No activity recorded.</p>
-      {/each}
+        {#each status.events.slice(0, 5) as event}
+          <div class="event">
+            <time>{event.slice(0, 23)}</time>
+            <span>{event.slice(23).trim()}</span>
+          </div>
+        {:else}
+          <p>No activity recorded.</p>
+        {/each}
+      {/if}
     </section>
     <section>
       <div class="bar">

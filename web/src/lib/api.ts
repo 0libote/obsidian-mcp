@@ -192,3 +192,22 @@ export function authenticate(username: string, password: string, key?: string) {
 export function logout() {
   return apiRequest('/api/logout', {method:'POST', body:{}});
 }
+
+export interface ActivityPage {
+  rows: { time: string; name: string | null; outcome: string | null; event: string }[];
+  names: string[];
+  total: number;
+  retained: number;
+  retention: number;
+  page: number;
+  size: number;
+  anchor: number;
+}
+
+export function fetchActivity(name: string, outcome: string, page: number, anchor?: number) {
+  return apiRequest<ActivityPage>('/api/activity', { method: 'POST', body: { name, outcome, page, anchor } });
+}
+
+export function saveRetention(retention: number) {
+  return apiRequest('/api/retention', { method: 'POST', body: { retention } });
+}
