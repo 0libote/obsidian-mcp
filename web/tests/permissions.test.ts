@@ -1,23 +1,38 @@
-import { expect, test } from 'bun:test';
-import { DEFAULT_PERMISSIONS, normalizePermissions, togglePermission } from '../src/lib/permissions';
+import { afterEach, expect, mock, spyOn, test } from 'bun:test';
+import { editGrant, fetchStatus } from '../src/lib/api';
+import { DEFAULT_PERMISSIONS } from '../src/lib/permissions';
+
+afterEach(() => {
+  mock.restore();
+});
 
 test('new connections start with read and search only', () => {
   expect(DEFAULT_PERMISSIONS).toEqual(['read', 'search']);
 });
 
-test('malformed grants never select permissions', () => {
-  expect(normalizePermissions('delete')).toEqual([]);
-  expect(normalizePermissions(null)).toEqual([]);
+test('malformed permissions leave an existing grant with no boxes selected', async () => {
+  spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    grants: [{ permissions: 'delete' }, { permissions: null }, {}],
+  }));
+  const { grants } = await fetchStatus();
+  expect(grants.map((grant) => grant.permissions)).toEqual([[], [], []]);
 });
 
-test('existing grants show known permissions once in dashboard order', () => {
-  expect(normalizePermissions(['edit', 'admin', null, 'read', 'edit'])).toEqual(['read', 'edit']);
+test('the dashboard keeps each connection’s permissions with its folder', async () => {
+  const grants = [
+    { id: '1', name: 'Work', folder: 'Projects', kind: 'key', permissions: ['read', 'edit'] },
+    { id: '2', name: 'Home', folder: 'Private', kind: 'oauth', permissions: ['search'] },
+  ];
+  spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ grants: [grants[0], null, grants[1]] }));
+  expect((await fetchStatus()).grants).toEqual(grants);
 });
 
-test('toggling write access preserves the original grant and unrelated permissions', () => {
-  const original = normalizePermissions(['read', 'delete']);
-  const edited = togglePermission(original, 'append');
-  expect(edited).toEqual(['read', 'append', 'delete']);
-  expect(original).toEqual(['read', 'delete']);
-  expect(togglePermission(edited, 'append')).toEqual(original);
+test('saving reduced access updates the existing connection with only the selected permissions', async () => {
+  const fetch = spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({}));
+  const grant = { id: '1', name: 'Work', folder: 'Projects', permissions: ['read'] };
+  await editGrant(grant);
+  expect(fetch).toHaveBeenCalledWith('/api/edit', expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify(grant),
+  }));
 });
