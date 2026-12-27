@@ -182,18 +182,26 @@ pub(super) fn start(database: PathBuf) {
     let (tx, rx) = mpsc::sync_channel::<Request>(1);
     REQUESTS.set(tx).unwrap();
     std::thread::spawn(move || {
-        let Ok(mut child) = Command::new(
-            std::env::var_os("OBSIDIAN_PYTHON").unwrap_or_else(|| "/usr/bin/python3".into()),
-        )
-        .args(["-I", "-c", include_str!("embed.py")])
-        .arg(model)
-        .env_clear()
-        .env("OPENBLAS_NUM_THREADS", "1")
-        .env("TOKENIZERS_PARALLELISM", "false")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn() else {
+        let worker = std::env::var_os("OBSIDIAN_EMBED_WORKER")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| p.with_file_name("obsidian-embed"))
+            });
+        let Some(worker) = worker else {
+            return;
+        };
+        let Ok(mut child) = Command::new(worker)
+            .arg(model)
+            .env_clear()
+            .envs(std::env::var_os("ORT_DYLIB_PATH").map(|path| ("ORT_DYLIB_PATH", path)))
+            .env("TOKENIZERS_PARALLELISM", "false")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
             eprintln!("Local model unavailable");
             return;
         };

@@ -106,13 +106,13 @@ Use `manage_bases` with `action` read, create or update for a `.base` path. Writ
 
 ## Local search and migration
 
-The Docker build downloads checksum-pinned [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) weights and tokenizer. Runtime inference uses a single CPU worker over local pipes. No note text or queries go to a model provider. As before, authorized MCP clients receive tool results and Obsidian Sync exchanges vault files. Protect `state.sqlite` alongside the vault. It holds note text, history and vectors outside the synced directory.
+The Docker build downloads checksum-pinned [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) weights and tokenizer. Runtime inference uses a Rust worker running ONNX Runtime on CPU over local pipes. No note text or queries go to a model provider. As before, authorized MCP clients receive tool results and Obsidian Sync exchanges vault files. Protect `state.sqlite` alongside the vault. It holds note text, history and vectors outside the synced directory.
 
 At startup the server checks file hashes and reuses unchanged vectors. The filesystem watcher and MCP writes update the text index and invalidate affected vectors. Background embedding resumes from SQLite after restarts. The first startup after upgrading rebuilds the old single-vector cache. MiniLM reads the first 12,000 characters, skips YAML and link-only lines, and uses headings to split prose into up to four sections (later sections share the fourth). Notes without prose use the filename. Each section averages up to eight 254-token chunks into one normalized vector. Search uses the best section match, and related notes use the best pair of sections. Full-text search still covers the whole indexed note. Scoped similarity scans are linear in note count.
 
 In `get_vault_info`, `semantic` reports `indexed_notes`, `embedded_notes` (cached vectors) and `pending_notes` (indexed notes without vectors) for the requested `path` or the granted folder. The filesystem count can include notes excluded from the index. `model_ready` reports whether the local worker initialized successfully and is still running. Cached vectors can remain when the model is unavailable. Readiness does not predict whether a query will find relevant notes.
 
-The dashboard and `semantic_status` in vault info, overview and search show `indexing` during backfill, `ready` when caught up, or `lexical` while the model is starting or unavailable. Queries also fall back to lexical results if inference exceeds 750 ms. Related notes use word overlap during fallback. Check the model files and Python environment, then restart the server to retry a failed worker. Dashboard **Reindex** checks notes and rebuilds full-text search.
+The dashboard and `semantic_status` in vault info, overview and search show `indexing` during backfill, `ready` when caught up, or `lexical` while the model is starting or unavailable. Queries also fall back to lexical results if inference exceeds 750 ms. Related notes use word overlap during fallback. Check the model files, `obsidian-embed` binary and ONNX Runtime library, then restart the server to retry a failed worker. Dashboard **Reindex** checks notes and rebuilds full-text search.
 
 Refresh the MCP connection after upgrading and remove any scheduled guide-generation requests. The old prompt and tool are retired. No write grant is needed for discovery. Files starting with `<!-- obsidian-mcp:index -->` are excluded from indexing regardless of name. They remain on disk and can still be listed and read. For optional cleanup, back up the vault, verify the marker and review each file for manual additions before trashing it in Obsidian. Deletions can sync to other devices. Keep unmarked notes, even those named `AI Index.md`. Remove the marker to keep a reviewed note searchable.
 
@@ -166,12 +166,13 @@ The semantic test always exercises lexical fallback. To include real inference o
 
 ```sh
 dir=$(mktemp -d)
-python3 -m venv "$dir/env"
-"$dir/env/bin/pip" install onnxruntime==1.23.2 tokenizers==0.22.1 numpy==2.3.5
+curl -fL https://registry.npmjs.org/onnxruntime-node/-/onnxruntime-node-1.23.2.tgz -o "$dir/ort.tgz"
+echo "fe70e8de46560c57c2dfb7170770da32dbb21684504a5c904346c44a56e154f2  $dir/ort.tgz" | sha256sum -c - || exit 1
+tar -xOf "$dir/ort.tgz" "package/bin/napi-v6/linux/$(node -p process.arch)/libonnxruntime.so.1" > "$dir/libonnxruntime.so.1"
 base=https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41
 curl -fL "$base/onnx/model.onnx" -o "$dir/model.onnx"
 curl -fL "$base/tokenizer.json" -o "$dir/tokenizer.json"
-export OBSIDIAN_PYTHON="$dir/env/bin/python" OBSIDIAN_MODEL_DIR="$dir"
+export ORT_DYLIB_PATH="$dir/libonnxruntime.so.1" OBSIDIAN_MODEL_DIR="$dir"
 python3 -B tests/semantic.py
 ```
 
