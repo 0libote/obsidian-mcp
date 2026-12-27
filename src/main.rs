@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use rand::Rng;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -97,14 +97,17 @@ async fn admin(
             "grants" | "approve" => auth::grant(&app, &db, &input, op == "approve"),
             "edit" => auth::edit_grant(&db, &input),
             "revoke" => {
-                let name: String = db
+                let name: Option<String> = db
                     .query_row(
                         "DELETE FROM grants WHERE id=? RETURNING name",
                         [field(&input, "id")],
                         |r| r.get(0),
                     )
+                    .optional()
                     .map_err(|_| "Revoke failed")?;
-                activity::record(&db, &name, "ok", "Access revoked");
+                if let Some(name) = name {
+                    activity::record(&db, &name, "ok", "Access revoked");
+                }
                 Ok(json!({}))
             }
             "reindex" => {

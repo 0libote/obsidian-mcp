@@ -190,6 +190,7 @@ def exercise(root):
     result = rpc(key, "tools/call", {"name": "read_note", "arguments": {"path": "Private.md"}})
     assert "classified" not in str(result), result
     call("/api/revoke", {"id": grant["id"]}, opener=web)
+    call("/api/revoke", {"id": grant["id"]}, opener=web)
     rpc(key, "tools/list", {}, 401)
     redirect = "http://127.0.0.1:9090/callback"
     client = call("/register", {"redirect_uris": [redirect]}, status=201)["client_id"]
@@ -225,6 +226,7 @@ def exercise(root):
                                                         rotated["refresh_token"]])
     revoked = call("/api/activity", {"name": "edited"}, opener=web)
     assert revoked["rows"][0]["event"] == "Access revoked"
+    assert sum(row["event"] == "Access revoked" for row in revoked["rows"]) == 1
     denied = call("/api/activity", {"name": "edited", "outcome": "denied"}, opener=web)
     assert denied["total"] and all(r["outcome"] == "denied" for r in denied["rows"])
     call("/api/edit", {"id": oauth["id"], "name": "oauth-edited", "folder": "Work",
