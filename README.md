@@ -148,15 +148,18 @@ For HTTP diagnostics, the signed-in owner's `GET /api/status` response includes 
 
 ## Development
 
+GitHub Actions runs the server and dashboard checks below on pull requests and pushes to `main`. Real-model inference and the Docker-based Headless test are separate local checks.
+
 Use Rust 1.98, Bun 1.5 and Linux. The production image installs Node 24 for the official CLI. Local tests use a simulated Sync process and temporary data. Leave port 8731 free.
 
 ```sh
+cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked
 python3 tests/smoke.py
 python3 -B tests/semantic.py
-(cd web && bun install --frozen-lockfile && bun run check && bun run build)
+(cd web && bun install --frozen-lockfile && bun run check && bun test && bun run build)
 ```
 
 The semantic test always exercises lexical fallback. To include real inference on a local development build, install the same assets outside the vault and run it again with both environment variables set. The test uses a temporary vault and a simulated client.

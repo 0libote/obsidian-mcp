@@ -135,9 +135,7 @@ pub async fn login(app: App, claim: bool, input: V) -> Response {
                 db.execute("DELETE FROM attempts WHERE at<=unixepoch()-60", [])
                     .map_err(|_| "database")?;
                 if db
-                    .query_row("SELECT count(*) FROM attempts", [], |r| {
-                        r.get::<_, i64>(0)
-                    })
+                    .query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))
                     .map_err(|_| "database")?
                     >= 10
                 {
