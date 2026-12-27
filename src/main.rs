@@ -1,3 +1,4 @@
+mod activity;
 mod auth;
 mod headless;
 mod mcp;
@@ -57,13 +58,6 @@ fn field<'a>(v: &'a V, k: &str) -> &'a str {
 fn error(status: StatusCode, msg: &str) -> Response {
     (status, Json(json!({"error":msg}))).into_response()
 }
-fn audit(db: &Connection, event: &str) {
-    let _ = db.execute("INSERT INTO events VALUES(datetime('now'),?)", [event]);
-    let _ = db.execute(
-        "DELETE FROM events WHERE rowid <= last_insert_rowid()-500",
-        [],
-    );
-}
 async fn admin(
     State(app): State<App>,
     Path(op): Path<String>,
@@ -98,12 +92,19 @@ async fn admin(
         let db = app.db.lock().map_err(|_| "Database unavailable")?;
         match op.as_str() {
             "status" => status(&app, &db).map_err(|_| "Status query failed".into()),
+            "activity" => activity::page(&db, &input).map_err(|_| "Activity query failed".into()),
+            "retention" => activity::set_retention(&db, &input),
             "grants" | "approve" => auth::grant(&app, &db, &input, op == "approve"),
             "edit" => auth::edit_grant(&db, &input),
             "revoke" => {
-                db.execute("DELETE FROM grants WHERE id=?", [field(&input, "id")])
+                let name: String = db
+                    .query_row(
+                        "DELETE FROM grants WHERE id=? RETURNING name",
+                        [field(&input, "id")],
+                        |r| r.get(0),
+                    )
                     .map_err(|_| "Revoke failed")?;
-                audit(&db, "Access revoked");
+                activity::record(&db, &name, "ok", "Access revoked");
                 Ok(json!({}))
             }
             "reindex" => {
@@ -136,17 +137,13 @@ fn status(app: &App, db: &Connection) -> rusqlite::Result<V> {
             }))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let events = db
-        .prepare("SELECT time||' UTC  '||event FROM events ORDER BY rowid DESC LIMIT 40")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({
         "origin":app.origin,
         "sync":sync::status(), "configured":sync::configured(),
         "notes":vault::count(db),
         "semantic":vault::semantic::status(db,""),
         "grants":grants,
-        "events":events,
+        "events":activity::recent(db)?,
         "usage":mcp::usage(db)?,
         "mcpHttp":app.timings.recent()
     }))
@@ -196,6 +193,7 @@ async fn main() {
  CREATE TABLE IF NOT EXISTS events(time TEXT,event TEXT);
  CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, redirects TEXT, created INTEGER DEFAULT(unixepoch()));
  CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY,name TEXT,folder TEXT,permissions TEXT,kind TEXT,token TEXT UNIQUE,expires INTEGER,client TEXT,redirect TEXT,challenge TEXT,code TEXT UNIQUE,refresh TEXT UNIQUE,refresh_until INTEGER);").unwrap();
+    activity::init(&db).unwrap();
     mcp::init(&db).unwrap();
     owner::init(&db);
     vault::init(&db).unwrap();
