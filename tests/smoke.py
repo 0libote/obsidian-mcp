@@ -198,7 +198,9 @@ def exercise(root):
     common = {"client_id": client, "redirect_uri": redirect, "resource": origin + "/mcp"}
     query = parse.urlencode(dict(common, response_type="code", state="state",
                                  code_challenge=challenge, code_challenge_method="S256"))
-    callback = call("/api/approve", dict(grants, query=query), opener=web)["redirect"]
+    call("/api/approve", dict(grants, query=query, name="x" * 101), opener=web, status=400)
+    approval = dict(grants, query=query, name="  T3 remote  ")
+    callback = call("/api/approve", approval, opener=web)["redirect"]
     code = parse.parse_qs(parse.urlsplit(callback).query)["code"][0]
     auth = dict(common, code=code, grant_type="authorization_code", code_verifier=verifier)
     call("/token", dict(auth, code_verifier="y"*64), status=400, form=True)
@@ -210,6 +212,7 @@ def exercise(root):
     rpc(tokens["access_token"], "tools/list", {}, 401)
     rpc(rotated["access_token"], "tools/list", {})
     oauth = next(g for g in call("/api/status", opener=web)["grants"] if g["kind"] == "OAuth")
+    assert oauth["name"] == "T3 remote"
     call("/api/edit", {"id": oauth["id"], "name": "oauth-edited", "folder": "Work",
                        "permissions": ["read"]}, opener=web)
     assert call("/api/status", opener=web)["grants"][0]["name"] == oauth["name"]

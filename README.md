@@ -32,9 +32,11 @@ A connected installation is bound to one vault. To change vaults, use a new Comp
 
 Use Streamable HTTP at `/mcp` on the same origin as the dashboard.
 
-- **OAuth** — Clients supporting dynamic registration can discover authorization metadata, register a public client and request access using the authorization code flow with S256 PKCE. Check the callback address before approving the folder and permissions. Access tokens last one hour. Refresh tokens rotate and expire after 30 days of inactivity.
+- **OAuth** — Clients supporting dynamic registration can discover authorization metadata, register a public client and request access using the authorization code flow with S256 PKCE. Check the callback address before approving the folder and permissions. Give the connection a name to identify it on the dashboard, or leave it blank to use the callback origin. Access tokens last one hour. Refresh tokens rotate and expire after 30 days of inactivity.
 - **API key** — Issue a separate key per client and send it as `Authorization: Bearer <key>`. Keys are displayed once and remain valid until revoked.
 - **Client access** — Choose **Edit** on the dashboard to change the folder or permissions for an API key or OAuth client. Changes apply on the next request without reconnecting. You can also rename API keys or revoke access entirely.
+
+When Codex runs on a remote T3 Code server, run `codex mcp login <server-name> --no-browser` in the T3 terminal. Open the printed link in your browser, select **Remote terminal**, review access and choose **Allow and get link**. Copy the callback URL and paste it into the waiting terminal prompt within two minutes. Keep the URL private. A normal redirect to `127.0.0.1` reaches the browser’s computer, so it can fail with “connection refused” when the client runs elsewhere.
 
 Use a vault-relative folder such as `Projects/Work`. An empty folder covers the whole vault. Paths supplied to tools are relative to the vault root. Hidden paths and symbolic links are excluded. Search returns snippets so treat search permission as content access.
 

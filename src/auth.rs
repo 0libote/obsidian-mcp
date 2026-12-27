@@ -94,7 +94,7 @@ fn access(input: &V) -> Result<(&str, String), String> {
         .ok_or("Select permissions")?;
     Ok((folder, json!(perms).to_string()))
 }
-fn key_name(input: &V) -> Result<&str, String> {
+fn grant_name(input: &V) -> Result<&str, String> {
     let name = field(input, "name").trim();
     if name.is_empty() || name.len() > 100 {
         return Err("Enter a short name".into());
@@ -112,7 +112,7 @@ pub fn edit_grant(db: &Connection, input: &V) -> Result<V, String> {
         )
         .map_err(|_| "Client access no longer exists")?;
     let name = if kind == "API key" {
-        Some(key_name(input)?)
+        Some(grant_name(input)?)
     } else {
         None
     };
@@ -129,7 +129,7 @@ pub fn grant(a: &App, db: &Connection, input: &V, oauth: bool) -> Result<V, Stri
     let id = secret();
     let key = secret();
     if !oauth {
-        let name = key_name(input)?;
+        let name = grant_name(input)?;
         db.execute(
             "INSERT INTO grants(id,name,folder,permissions,kind,token) VALUES(?,?,?,?,'API key',?)",
             params![id, name, folder, permissions, hash(&key)],
@@ -174,7 +174,11 @@ pub fn grant(a: &App, db: &Connection, input: &V, oauth: bool) -> Result<V, Stri
         return Err("Unregistered redirect".into());
     }
     let mut url = Url::parse(redirect).map_err(|_| "Invalid redirect")?;
-    let name = url.origin().ascii_serialization();
+    let name = if field(input, "name").trim().is_empty() {
+        url.origin().ascii_serialization()
+    } else {
+        grant_name(input)?.to_owned()
+    };
     db.execute("INSERT INTO grants(id,name,folder,permissions,kind,client,redirect,challenge,code,expires) VALUES(?,?,?,?,'OAuth',?,?,?,?,unixepoch()+120)",params![id,name,folder,permissions,client,redirect,challenge,hash(&key)]).map_err(|_|"Cannot authorize")?;
     url.query_pairs_mut()
         .append_pair("code", &key)

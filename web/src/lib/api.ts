@@ -40,6 +40,7 @@ export interface ConnectInput {
 }
 
 export interface ApproveInput {
+  name: string;
   query: string;
   folder: string;
   permissions: string[];
