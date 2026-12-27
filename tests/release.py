@@ -1,5 +1,6 @@
 """Exercise channel updates against an in-memory registry and release history."""
 
+import os
 import subprocess
 import sys
 import unittest
@@ -77,6 +78,26 @@ class Releases(unittest.TestCase):
 
     def stable(self, sha, number=""):
         publish.publish("repo", sha, "workflow_dispatch", number)
+
+    @patch.dict(os.environ, GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1")
+    def test_first_push_bootstraps_without_overwriting_on_denied_reads(self):
+        with (
+            patch.object(publish, "build", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.push("a")
+        self.assertEqual(list(self.images), ["repo:pre-a-42-1"])
+
+    @patch.dict(os.environ, GITHUB_RUN_ID="43", GITHUB_RUN_ATTEMPT="1")
+    def test_first_push_retries_after_package_creation(self):
+        def read(image):
+            if not self.images:
+                raise PermissionError
+            return self.lookup(image)
+
+        with patch.object(publish, "build", side_effect=read):
+            self.push("a")
+        self.assertEqual(self.lookup("repo:pre"), ("a", "pre-a"))
 
     def test_out_of_order_push_and_retry(self):
         self.push("b")
