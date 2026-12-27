@@ -22,8 +22,6 @@ def build(image):
     if result.returncode:
         if f"{image}: not found" in result.stderr or "manifest unknown" in result.stderr.lower():
             return None
-        if "403 Forbidden" in result.stderr:
-            raise PermissionError(result.stderr)
         raise RuntimeError(result.stderr)
     labels = json.loads(result.stdout)["config"]["Labels"]
     return labels["org.opencontainers.image.revision"], labels["org.opencontainers.image.version"]
@@ -62,23 +60,13 @@ def next_version(previous, requested):
     return f"{major}.{minor}.{patch + 1}"
 
 
-def push_local(target):
-    subprocess.run(["docker", "tag", "obsidian-mcp:local", target], check=True)
-    subprocess.run(["docker", "push", target], check=True)
-
-
 def publish_pre(image, sha):
     source = f"{image}:pre-{sha}"
     expected = (sha, f"pre-{sha}")
-    try:
-        existing = build(source)
-    except PermissionError:
-        # GHCR can deny reads until the first push creates the package.
-        initial = f"{source}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-        push_local(initial)
-        existing = build(source)
+    existing = build(source)
     if existing is None:
-        push_local(source)
+        subprocess.run(["docker", "tag", "obsidian-mcp:local", source], check=True)
+        subprocess.run(["docker", "push", source], check=True)
     elif existing != expected:
         raise ValueError(f"Unexpected build for {source}")
     alias(source, f"{image}:pre", expected, forward_only=True)
