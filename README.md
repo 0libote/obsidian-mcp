@@ -175,9 +175,14 @@ GitHub Actions runs the server and dashboard checks below on pull requests and p
 
 ### Publishing stable
 
-After the desired `main` commit reaches `pre`, open **Actions → CI → Run workflow** on `main`. Leave the version blank for the initial Cargo version and subsequent patch bumps, or enter a higher version such as `1.0.0`. The workflow refuses to promote an untested commit. It creates the Git tag, points the numbered Docker tag and `latest` at the tested image, and publishes a GitHub Release with generated notes. The image keeps its original build labels.
+Wait for the desired commit on `main` to pass CI and publish its `pre-<commit>` image. Then choose either route.
 
-Rerun a failed job to retry. Each passing push also checks the highest stable Git tag and recreates missing Docker tags and the GitHub Release if publication stopped after tagging. Keep the commit images in GHCR. The workflow uses the repository token. For anonymous pulls, make the GHCR package public after its first publication.
+- In **Releases → Draft a new release**, select that commit, create a tag such as `v1.2.3` or `1.2.3` and publish the release. The workflow keeps your notes. Drafts, Git tags alone and releases marked as prereleases do not promote an image.
+- In **Actions → CI → Run workflow**, select `main`. Leave the version blank for the initial Cargo version and subsequent patch bumps, or enter a higher version such as `1.0.0`. This creates a GitHub Release with generated notes.
+
+Both routes publish `ghcr.io/0libote/obsidian-mcp:1.2.3` for version `1.2.3`. The stable image inherits the tested files and commit label and sets `org.opencontainers.image.version` to `1.2.3`. The highest published stable version gets `latest`. The `pre` channel stays independent.
+
+Rerun a failed job to retry. Each passing push also repairs missing Docker tags for the highest published stable release. Keep the commit images in GHCR. The workflow uses the repository token. For anonymous pulls, make the GHCR package public after its first publication.
 
 ### Local checks
 

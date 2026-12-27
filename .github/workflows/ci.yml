@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
@@ -18,7 +20,7 @@ concurrency:
 
 jobs:
   server:
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -39,7 +41,7 @@ jobs:
       - run: python3 -B tests/semantic.py
 
   dashboard:
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -62,9 +64,11 @@ jobs:
   publish:
     needs: [server, dashboard]
     if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && needs.server.result == 'success' && needs.dashboard.result == 'success'))
+      !cancelled() && (
+        (github.event_name == 'release' && !github.event.release.prerelease) ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'push' && needs.server.result == 'success' && needs.dashboard.result == 'success')
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -78,6 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'release' && 'refs/heads/main' || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -106,7 +111,7 @@ jobs:
       - name: Publish and reconcile channels
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ github.event.release.tag_name || inputs.version }}
         run: python3 scripts/publish.py
       - name: Verify published image
         if: github.event_name == 'push'

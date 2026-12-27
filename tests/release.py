@@ -16,33 +16,41 @@ class Registry(unittest.TestCase):
             command.return_value = subprocess.CompletedProcess(
                 [], 1, stderr="ERROR: repo:pre: not found"
             )
-            self.assertIsNone(publish.revision("repo:pre"))
+            self.assertIsNone(publish.build("repo:pre"))
             command.return_value = subprocess.CompletedProcess([], 1, stderr="401 Unauthorized")
             with self.assertRaises(RuntimeError):
-                publish.revision("repo:pre")
+                publish.build("repo:pre")
 
 
 class Releases(unittest.TestCase):
     def setUp(self):
         self.images = {}
+        self.labels = {}
         self.tags = {}
         self.releases = set()
-        self.enterContext(patch.object(publish, "revision", self.images.get))
+        self.enterContext(patch.object(publish, "build", self.lookup))
         self.enterContext(patch.object(publish, "run", self.query))
         self.enterContext(patch.object(subprocess, "run", self.command))
 
+    def lookup(self, image):
+        if image in self.images:
+            return self.images[image], self.labels[image]
+        return None
+
     def query(self, *args):
         match args:
-            case "git", "tag", *_:
-                return "\n".join(self.tags)
+            case "git", "tag", "--list", tag:
+                return tag if tag in self.tags else ""
             case "git", "rev-list", "-1", tag:
                 return self.tags[tag]
             case "git", "merge-base", a, b:
                 return min(a, b)
-            case "gh", "api", _, "-f", ref, "-f", sha:
-                tag = ref.removeprefix("ref=refs/tags/")
-                self.assertNotIn(tag, self.tags)
-                self.tags[tag] = sha.removeprefix("sha=")
+            case "gh", "api", "repos/{owner}/{repo}/releases", *_:
+                return "\n".join(self.releases)
+            case "gh", "release", "create", tag, "--target", sha, *_:
+                self.assertNotIn(tag, self.releases)
+                self.releases.add(tag)
+                self.tags[tag] = sha
             case _:
                 self.fail(args)
 
@@ -53,21 +61,22 @@ class Releases(unittest.TestCase):
             case ["docker", "push", image]:
                 self.assertNotIn(image, self.images)
                 self.images[image] = image.split("pre-")[1]
+                self.labels[image] = image.split(":")[1]
+            case ["docker", "buildx", "build", _, "--push", "--tag", target, "-"]:
+                base, label = kwargs["input"].splitlines()
+                self.images[target] = self.images[base.removeprefix("FROM ")]
+                self.labels[target] = label.removeprefix("LABEL org.opencontainers.image.version=")
             case ["docker", "buildx", "imagetools", "create", _, "--tag", target, source]:
                 self.images[target] = self.images[source]
-            case ["gh", "release", "view", tag, *_]:
-                return subprocess.CompletedProcess(args, int(tag not in self.releases))
-            case ["gh", "release", "create", tag, *_]:
-                self.assertNotIn(tag, self.releases)
-                self.releases.add(tag)
+                self.labels[target] = self.labels[source]
             case _:
                 self.fail(args)
 
     def push(self, sha):
-        publish.publish("repo", sha, False, "")
+        publish.publish("repo", sha, "push", "")
 
     def stable(self, sha, number=""):
-        publish.publish("repo", sha, True, number)
+        publish.publish("repo", sha, "workflow_dispatch", number)
 
     def test_out_of_order_push_and_retry(self):
         self.push("b")
@@ -87,9 +96,28 @@ class Releases(unittest.TestCase):
         self.assertEqual(self.images["repo:1.2.9"], "a")
         self.assertEqual(self.releases, {"v1.2.9", "v1.2.10"})
 
-    def test_resume_after_tag_creation(self):
+    def test_published_release_uses_tag_and_preserves_newer_latest(self):
+        self.push("a")
+        self.push("b")
+        self.tags.update({"1.0.0": "a", "v1.1.0": "b"})
+        self.releases.update(self.tags)
+        for tag in ["v1.1.0", "1.0.0", "v1.1.0"]:
+            publish.publish("repo", self.tags[tag], "release", tag)
+        self.assertEqual(self.lookup("repo:latest"), ("b", "1.1.0"))
+        self.assertEqual(self.lookup("repo:1.0.0"), ("a", "1.0.0"))
+        self.assertEqual(self.lookup("repo:pre"), ("b", "pre-b"))
+
+    def test_unpublished_tag_cannot_promote(self):
+        self.tags["v1.0.0"] = "a"
+        self.push("a")
+        with self.assertRaises(ValueError):
+            publish.publish("repo", "a", "release", "v1.0.0")
+        self.assertNotIn("repo:latest", self.images)
+
+    def test_resume_after_release_creation(self):
         self.push("a")
         self.tags["v1.0.0"] = "a"
+        self.releases.add("v1.0.0")
         self.push("b")
         self.assertEqual(self.images["repo:1.0.0"], "a")
         self.assertEqual(self.images["repo:latest"], "a")
@@ -112,7 +140,9 @@ class Releases(unittest.TestCase):
     def test_never_overwrite_version(self):
         self.push("a")
         self.tags["v1.0.0"] = "a"
+        self.releases.add("v1.0.0")
         self.images["repo:1.0.0"] = "other"
+        self.labels["repo:1.0.0"] = "1.0.0"
         with self.assertRaises(ValueError):
             self.push("b")
 

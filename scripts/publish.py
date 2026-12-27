@@ -12,7 +12,7 @@ def run(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def revision(image):
+def build(image):
     result = subprocess.run(
         ["docker", "buildx", "imagetools", "inspect", image, "--format", "{{json .Image}}"],
         capture_output=True,
@@ -23,22 +23,23 @@ def revision(image):
         if f"{image}: not found" in result.stderr or "manifest unknown" in result.stderr.lower():
             return None
         raise RuntimeError(result.stderr)
-    return json.loads(result.stdout)["config"]["Labels"]["org.opencontainers.image.revision"]
+    labels = json.loads(result.stdout)["config"]["Labels"]
+    return labels["org.opencontainers.image.revision"], labels["org.opencontainers.image.version"]
 
 
-def alias(source, target, sha, *, fixed=False, forward_only=False):
-    current = revision(target)
-    if current == sha:
+def alias(source, target, expected, *, forward_only=False):
+    current = build(target)
+    if current == expected:
         return
     # CI can finish out of order, including on retries of old commits.
-    if forward_only and current and run("git", "merge-base", current, sha) != current:
+    if forward_only and current and run("git", "merge-base", current[0], expected[0]) != current[0]:
         return
-    if fixed and current:
-        raise ValueError(f"Refusing to replace {target} at {current}")
     subprocess.run(
         ["docker", "buildx", "imagetools", "create", "--prefer-index=false", "--tag", target, source],
         check=True,
     )
+    if build(target) != expected:
+        raise ValueError(f"Registry did not return the expected build for {target}")
 
 
 def version(value):
@@ -59,77 +60,116 @@ def next_version(previous, requested):
     return f"{major}.{minor}.{patch + 1}"
 
 
-def reconcile(image, number, sha):
+def publish_pre(image, sha):
     source = f"{image}:pre-{sha}"
-    if revision(source) != sha:
-        raise ValueError(f"Missing tested build {source}")
-    alias(source, f"{image}:{number}", sha, fixed=True)
-    alias(source, f"{image}:latest", sha)
-    tag = f"v{number}"
-    if subprocess.run(["gh", "release", "view", tag, "--json", "tagName"], check=False).returncode:
+    expected = (sha, f"pre-{sha}")
+    existing = build(source)
+    if existing is None:
+        subprocess.run(["docker", "tag", "obsidian-mcp:local", source], check=True)
+        subprocess.run(["docker", "push", source], check=True)
+    elif existing != expected:
+        raise ValueError(f"Unexpected build for {source}")
+    alias(source, f"{image}:pre", expected, forward_only=True)
+
+
+def tested_image(image, sha):
+    source = f"{image}:pre-{sha}"
+    if build(source) != (sha, f"pre-{sha}"):
+        raise ValueError(f"Missing tested build {source}. Wait for the main push to finish.")
+    return source
+
+
+def reconcile(image, number, sha, *, latest):
+    target = f"{image}:{number}"
+    expected = (sha, number)
+    existing = build(target)
+    if existing is None:
+        source = tested_image(image, sha)
+        # Inherit the tested filesystem and change only the stable version label.
         subprocess.run(
-            [
-                "gh",
-                "release",
-                "create",
-                tag,
-                "--verify-tag",
-                "--generate-notes",
-                "--title",
-                tag,
-                "--notes",
-                f"Docker image: `{image}:{number}`",
-            ],
+            ["docker", "buildx", "build", "--provenance=false", "--push", "--tag", target, "-"],
+            input=f"FROM {source}\nLABEL org.opencontainers.image.version={number}\n",
+            text=True,
             check=True,
         )
+        if build(target) != expected:
+            raise ValueError(f"Unexpected build for {target}")
+    elif existing != expected:
+        raise ValueError(f"Refusing to replace {target} at {existing}")
+    if latest:
+        alias(target, f"{image}:latest", expected)
 
 
-def publish(image, sha, promote, requested):
-    source = f"{image}:pre-{sha}"
-    if not promote:
-        existing = revision(source)
-        if existing is None:
-            subprocess.run(["docker", "tag", "obsidian-mcp:local", source], check=True)
-            subprocess.run(["docker", "push", source], check=True)
-        elif existing != sha:
-            raise ValueError(f"Unexpected revision for {source}")
-        alias(source, f"{image}:pre", sha, forward_only=True)
-
-    tags = run("git", "tag", "--list", "v*").splitlines()
-    previous = max(
-        (t[1:] for t in tags if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", t)), key=version, default=None
+def stable_releases():
+    tags = run(
+        "gh",
+        "api",
+        "repos/{owner}/{repo}/releases",
+        "--paginate",
+        "--jq",
+        ".[] | select(.draft == false and .prerelease == false) | .tag_name",
     )
-    if previous:
-        released = run("git", "rev-list", "-1", f"v{previous}")
-        reconcile(image, previous, released)
-        if promote and released == sha:
-            if requested and requested != previous:
-                raise ValueError(f"Already released as {previous}")
-            return
-        if promote and run("git", "merge-base", released, sha) != released:
-            raise ValueError("Cannot promote an older commit")
+    releases = {}
+    for tag in tags.splitlines():
+        if re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag):
+            number = tag.removeprefix("v")
+            if number in releases:
+                raise ValueError(f"Duplicate stable version {number}")
+            releases[number] = tag
+    return releases
 
-    if promote:
-        if revision(f"{image}:pre") != sha or revision(source) != sha:
+
+def publish(image, sha, event, requested):
+    if event == "push":
+        publish_pre(image, sha)
+
+    releases = stable_releases()
+    previous = max(releases, key=version, default=None)
+    if event == "release":
+        number = requested.removeprefix("v")
+        version(number)
+        if releases.get(number) != requested or run("git", "rev-list", "-1", requested) != sha:
+            raise ValueError("Release must match its published tag and commit")
+        reconcile(image, number, sha, latest=number == previous)
+        return
+
+    if previous:
+        released = run("git", "rev-list", "-1", releases[previous])
+        reconcile(image, previous, released, latest=True)
+        if event == "workflow_dispatch":
+            if released == sha and (not requested or requested == previous):
+                return
+            if run("git", "merge-base", released, sha) != released:
+                raise ValueError("Cannot promote an older commit")
+
+    if event == "workflow_dispatch":
+        tested_image(image, sha)
+        if build(f"{image}:pre") != (sha, f"pre-{sha}"):
             raise ValueError("Wait for this main commit to publish to pre before promoting")
         number = next_version(previous, requested)
-        # The tag records intent before any stable writes, so the next push can finish them.
+        tag = f"v{number}"
+        if run("git", "tag", "--list", tag) and run("git", "rev-list", "-1", tag) != sha:
+            raise ValueError(f"{tag} already points at another commit")
         run(
             "gh",
-            "api",
-            "repos/{owner}/{repo}/git/refs",
-            "-f",
-            f"ref=refs/tags/v{number}",
-            "-f",
-            f"sha={sha}",
+            "release",
+            "create",
+            tag,
+            "--target",
+            sha,
+            "--generate-notes",
+            "--title",
+            tag,
+            "--notes",
+            f"Docker image: `{image}:{number}`",
         )
-        reconcile(image, number, sha)
+        reconcile(image, number, sha, latest=True)
 
 
 if __name__ == "__main__":
     publish(
         os.environ["IMAGE"].lower(),
         os.environ["GITHUB_SHA"],
-        os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch",
+        os.environ["GITHUB_EVENT_NAME"],
         os.environ["VERSION"],
     )
