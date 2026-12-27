@@ -51,7 +51,7 @@
     if (status.retention === null || busy) return;
     const limit = Number(select.value);
     select.value = String(status.retention);
-    if (limit < status.retention && !confirm(`Keep only the newest ${limit.toLocaleString()} events across all connections? Older events will be permanently deleted.`)) return;
+    if (limit < status.retention && !confirm(`Keep only the latest ${limit.toLocaleString()} activity events across all connections? Any events beyond this limit will be permanently deleted now. Your notes will stay intact.`)) return;
     void run('retention', () => saveRetention(limit));
   }
 
@@ -131,15 +131,18 @@
         <h2>Recent activity</h2>
         <button class="quiet" aria-expanded={expanded} onclick={() => expanded = !expanded}>{expanded ? 'Show less' : 'View history'}</button>
       </div>
-      <label class="retention">
-        <span>Activity retention<small>Across all connections</small></span>
-        <select disabled={!!busy || status.retention === null} value={String(status.retention)} onchange={(e) => changeLimit(e.currentTarget)}>
-          {#if status.retention === null}<option value="null">Unavailable</option>{/if}
-          {#each [500, 1000, 5000, 10000, 50000] as limit}
-            <option value={String(limit)}>{limit.toLocaleString()} events</option>
-          {/each}
-        </select>
-      </label>
+      <div class="retention">
+        <label>
+          Keep the latest
+          <select aria-describedby="retention-help" disabled={!!busy || status.retention === null} value={String(status.retention)} onchange={(e) => changeLimit(e.currentTarget)}>
+            {#if status.retention === null}<option value="null">Unavailable</option>{/if}
+            {#each [500, 1000, 5000, 10000, 50000] as limit}
+              <option value={String(limit)}>{limit.toLocaleString()} events</option>
+            {/each}
+          </select>
+        </label>
+        <small id="retention-help">All connections share this limit. Older activity is deleted automatically. Your notes are unaffected.</small>
+      </div>
       {#if expanded}
         {#key status.retention}
           <Activity {onExpired} />
@@ -202,12 +205,14 @@
   h1 { display: flex; }
   main { padding: 12px 0 60px; }
   section { margin-top: 36px; }
-  .bar, dd, button, .retention { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .bar, dd, button { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   section .bar { border-bottom: 1px solid #404145; padding-bottom: 10px; }
   dl, dd { margin: 0; }
   .row, .grant, .event { display: grid; align-items: center; gap: 16px; grid-template-columns: 180px minmax(0,1fr); }
-  .retention { flex-wrap: wrap; }
-  .row, .grant, .event, .retention, p { padding: 14px 0; border-bottom: 1px solid var(--line); }
+  .retention { margin-top: 14px; padding: 12px 14px; background: #191a1d; border: 1px solid var(--line); border-radius: 8px; }
+  .retention label { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-weight: 500; }
+  .retention small { margin-top: 6px; line-height: 1.5; }
+  .row, .grant, .event, p { padding: 14px 0; border-bottom: 1px solid var(--line); }
   dt, p, time, small { color: var(--muted); }
   time { font-size: 13px; font-variant-numeric: tabular-nums; }
   small { display: block; margin-top: 3px; font-size: 13px; }

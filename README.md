@@ -152,7 +152,7 @@ The owner dashboard shows cumulative calls, failures, permission denials, and av
 
 Recent activity shows the client name, operation, outcome and duration for individual calls. Failed calls include a fixed category such as `invalid_base64` or `revision_mismatch`. Unrecognized failures use `other`. The dashboard shows the five latest events. Choose **View history** to browse 25 at a time, filter by connection name and outcome, or refresh to include new events. Identical names share a filter. Previously unnamed events remain visible under All connections. Successful OAuth sign-ins, token refreshes, API key creation, access changes and revocations now include the connection name.
 
-Under **Recent activity → Activity retention**, the owner can keep 500, 1,000, 5,000, 10,000 (default) or 50,000 events across all connections. Lowering the limit immediately removes older entries beyond it. This setting persists across restarts and leaves cumulative usage and HTTP diagnostics unchanged.
+Under **Recent activity → Keep the latest**, the owner can keep 500, 1,000, 5,000, 10,000 (default) or 50,000 events across all connections. Lowering the limit immediately removes older entries beyond it. This setting persists across restarts and leaves cumulative usage and HTTP diagnostics unchanged.
 
 Durations measure server handler time through the operation, including worker and database waits inside the handler, excluding logging and network time. Usage logs omit arguments, results, error text and credentials.
 
