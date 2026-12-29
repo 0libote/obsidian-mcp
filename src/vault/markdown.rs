@@ -311,13 +311,23 @@ fn block_lines(content: &str) -> HashMap<&str, Option<usize>> {
 }
 
 pub(super) fn tasks(content: &str) -> Vec<Value> {
-    let ids = block_lines(content);
+    // pulldown-cmark consumes one byte between the brackets, including tabs.
+    if !content
+        .match_indices('[')
+        .any(|(i, _)| content.as_bytes().get(i + 2) == Some(&b']'))
+    {
+        return Vec::new();
+    }
+    // A task's block ID can only be duplicated if the note has a second caret.
+    let ids = content.matches('^').nth(1).map(|_| block_lines(content));
     markers(content)
         .map(|(line, pos, completed)| {
             let text = content[pos + 3..].lines().next().unwrap_or("").trim();
             let mut task = json!({"line":line,"text":text,"completed":completed});
             if let Some(id) = block_id(text)
-                && ids.get(id) == Some(&Some(line))
+                && ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.get(id) == Some(&Some(line)))
             {
                 task["block_id"] = json!(id);
             }
