@@ -112,15 +112,35 @@ fn query_terms(query: &str, related: bool, natural: bool) -> Vec<&str> {
 }
 
 fn matched_terms(terms: &[&str], title: &str, body: &str, fuzzy: bool) -> usize {
-    let mut missing: HashSet<_> = terms.iter().copied().collect();
-    for word in words(title).chain(words(body)) {
+    let words = words(title).chain(words(body));
+    if !fuzzy && terms.len() > 6 {
+        let shortest = terms.iter().map(|t| t.len()).min().unwrap();
+        let mut missing: HashSet<_> = terms.iter().copied().collect();
+        for word in words {
+            if missing.is_empty() {
+                break;
+            }
+            if word.len() >= shortest {
+                missing.remove(word);
+            }
+        }
+        return terms.len() - missing.len();
+    }
+
+    let mut missing = Vec::with_capacity(terms.len());
+    for &term in terms {
+        if !missing.contains(&term) {
+            missing.push(term);
+        }
+    }
+    for word in words {
         if missing.is_empty() {
             break;
         }
         if fuzzy {
             missing.retain(|t| !close_word(word, t))
-        } else {
-            missing.remove(word);
+        } else if let Some(i) = missing.iter().position(|&t| t == word) {
+            missing.swap_remove(i);
         }
     }
     terms.len() - missing.len()
