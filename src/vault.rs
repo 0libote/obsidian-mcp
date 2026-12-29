@@ -1,3 +1,18 @@
+// Keep the range visible to SQLite so scoped reads can seek into the path index.
+macro_rules! folder_sql {
+    ($folder:expr, $select:literal, $suffix:literal) => {
+        if $folder.is_empty() {
+            concat!($select, " WHERE ?1='' ", $suffix)
+        } else {
+            concat!(
+                $select,
+                " WHERE n.path>=?1||'/' AND n.path<?1||'0' ",
+                $suffix
+            )
+        }
+    };
+}
+
 mod batch_write;
 mod files;
 mod history;
