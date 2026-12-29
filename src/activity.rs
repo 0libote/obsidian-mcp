@@ -98,16 +98,24 @@ pub fn page(db: &Connection, input: &V) -> rusqlite::Result<V> {
     const SIZE: i64 = 25;
     let name = field(input, "name");
     let outcome = field(input, "outcome");
-    let (latest, retained, retention): (i64,i64,i64) = db.query_row(
-        "SELECT coalesce(max(id),0),count(*),(SELECT retention FROM activity_settings) FROM activity",
-        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (latest, retained, retention): (i64, i64, i64) = db.query_row(
+        "SELECT (SELECT coalesce(max(id),0) FROM activity),
+                (SELECT count(*) FROM activity),
+                (SELECT retention FROM activity_settings)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
     let anchor = input["anchor"].as_i64().unwrap_or(latest).clamp(0, latest);
     let filters = "FROM activity WHERE id<=?1 AND (?2='' OR name=?2) AND (?3='' OR outcome=?3)";
-    let total: i64 = db.query_row(
-        &format!("SELECT count(*) {filters}"),
-        params![anchor, name, outcome],
-        |r| r.get(0),
-    )?;
+    let total = if anchor == latest && name.is_empty() && outcome.is_empty() {
+        retained
+    } else {
+        db.query_row(
+            &format!("SELECT count(*) {filters}"),
+            params![anchor, name, outcome],
+            |r| r.get(0),
+        )?
+    };
     let page = input["page"]
         .as_i64()
         .unwrap_or(0)
