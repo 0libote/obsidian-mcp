@@ -249,12 +249,21 @@ pub(super) fn search(
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let sql = folder_sql!(
-        folder,
-        "SELECT n.path,v.vector,n.rowid IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?2)
-         FROM notes n LEFT JOIN minilm_v2 v ON n.path=v.path",
-        "AND n.mtime>=?3 AND n.mtime<?4 ORDER BY n.path"
-    );
+    let sql = if vector.is_some() {
+        folder_sql!(
+            folder,
+            "SELECT n.path,v.vector,n.rowid IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?2)
+             FROM notes n LEFT JOIN minilm_v2 v ON n.path=v.path",
+            "AND n.mtime>=?3 AND n.mtime<?4 ORDER BY n.path"
+        )
+    } else {
+        folder_sql!(
+            folder,
+            "SELECT n.path,NULL,n.rowid IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?2)
+             FROM notes n",
+            "AND n.mtime>=?3 AND n.mtime<?4 ORDER BY n.path"
+        )
+    };
     let mut stmt = db.prepare(sql).map_err(db_err)?;
     let mut rows = stmt
         .query(params![
