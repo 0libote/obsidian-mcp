@@ -249,16 +249,17 @@ pub(super) fn search(
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let mut stmt = db.prepare(
-        "SELECT n.path,v.vector,n.rowid IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?1)
-         FROM notes n LEFT JOIN minilm_v2 v ON n.path=v.path
-         WHERE (?2='' OR (n.path>=?2||'/' AND n.path<?2||'0'))
-         AND n.mtime>=?3 AND n.mtime<?4 ORDER BY n.path",
-    ).map_err(db_err)?;
+    let sql = folder_sql!(
+        folder,
+        "SELECT n.path,v.vector,n.rowid IN (SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?2)
+         FROM notes n LEFT JOIN minilm_v2 v ON n.path=v.path",
+        "AND n.mtime>=?3 AND n.mtime<?4 ORDER BY n.path"
+    );
+    let mut stmt = db.prepare(sql).map_err(db_err)?;
     let mut rows = stmt
         .query(params![
-            if fts.is_empty() { "\"\"" } else { &fts },
             folder,
+            if fts.is_empty() { "\"\"" } else { &fts },
             args.get("modified_after")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
@@ -369,9 +370,8 @@ pub(super) fn overview(db: &Connection, scope: &str, args: &Args) -> Result<Valu
     let mut folders = std::collections::BTreeMap::new();
     let mut important = Vec::new();
     let mut notes = 0;
-    let mut stmt=db.prepare(
-        "SELECT path,size FROM notes WHERE ?1='' OR (path>=?1||'/' AND path<?1||'0') ORDER BY path",
-    ).map_err(db_err)?;
+    let sql = folder_sql!(folder, "SELECT path,size FROM notes n", "ORDER BY path");
+    let mut stmt = db.prepare(sql).map_err(db_err)?;
     let mut rows = stmt.query([folder]).map_err(db_err)?;
     while let Some(row) = rows.next().map_err(db_err)? {
         let path: String = row.get(0).map_err(db_err)?;

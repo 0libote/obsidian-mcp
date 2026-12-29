@@ -23,11 +23,21 @@ pub(super) fn batch(root: &Path, folder: &str, args: &Args) -> Result<Value, Str
 pub(super) fn find_tasks(db: &Connection, folder: &str, args: &Args) -> Result<Value, String> {
     let folder = files::folder_filter(folder, args)?;
     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-    if !path.is_empty() {
-        validate_note_path(path, folder)?
-    }
-    let mut stmt=db.prepare("SELECT path,hash,content FROM notes WHERE (?1='' OR (path>=?1||'/' AND path<?1||'0')) AND (?2='' OR path=?2) ORDER BY path").map_err(db_err)?;
-    let mut rows = stmt.query([folder, path]).map_err(db_err)?;
+    let (sql, filter) = if path.is_empty() {
+        (
+            folder_sql!(
+                folder,
+                "SELECT path,hash,content FROM notes n",
+                "ORDER BY path"
+            ),
+            folder,
+        )
+    } else {
+        validate_note_path(path, folder)?;
+        ("SELECT path,hash,content FROM notes WHERE path=?1", path)
+    };
+    let mut stmt = db.prepare(sql).map_err(db_err)?;
+    let mut rows = stmt.query([filter]).map_err(db_err)?;
     let mut tasks = Vec::new();
     let limit = optional_limit(args, 50, 200);
     let mut skip = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
